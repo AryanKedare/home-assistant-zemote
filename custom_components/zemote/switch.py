@@ -1,4 +1,4 @@
-"""Zemote switch platform — non-dimmable lights, power modules, and IR (SUR) devices."""
+"""Zemote switch platform — wired switches, non-AC IR remotes and lock settings."""
 from __future__ import annotations
 
 import logging
@@ -12,8 +12,25 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, SIGNAL_STATE_UPDATED
+from .ir import build_ir_code
+from .remote import fetch_remote_profile, find_power_command
+from .shadow import fetch_reported_shadow
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _vacation_from_set(value: Any) -> bool | None:
+    """Decode the vacation bit from Zemote's SET response."""
+    text = str(value or "").strip().upper()
+    if not text:
+        return None
+    if text.startswith("U"):
+        bits = [char for char in text[1:] if char in "01"]
+        return bool(int(bits[-1])) if bits else None
+    digits = [char for char in text if char.isdigit()]
+    if len(digits) >= 2 and digits[1] in "01":
+        return bool(int(digits[1]))
+    return None
 
 
 async def async_setup_entry(
@@ -22,37 +39,35 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     hub = hass.data[DOMAIN][entry.entry_id]
-    switches = [
-        ZemoteSwitch(hub, d)
-        for d in hub.devices
-        if d["platform"] == "switch"
-    ]
+    switches: list[SwitchEntity] = []
+    for device in hub.devices:
+        if device.get("platform") == "switch":
+            if str(device.get("channelKey", "")).upper().replace("_", " ") != "AC":
+                switches.append(ZemoteSwitch(hub, device))
+        if device.get("platform") == "lock":
+            switches.append(ZemoteLockVacationSwitch(hub, device))
     async_add_entities(switches, True)
 
 
 class ZemoteSwitch(SwitchEntity):
-    """Represents a Zemote switch channel (wired module or IR/SUR remote)."""
+    """Represents a Zemote wired switch channel or non-AC SUR remote."""
 
     _attr_has_entity_name = True
 
     def __init__(self, hub: Any, device: dict) -> None:
-        self._hub     = hub
-        self._device  = device
-        self._serial  = device["serialNumber"]
+        self._hub = hub
+        self._device = device
+        self._serial = device["serialNumber"]
         self._channel = device["channelKey"]
-
-        # SUR / IR device detection — present and non-empty brand/codeset
-        self._sur_type    = device.get("channelKey", "")  # e.g. "AC", "TV", "DTH"
-        self._sur_brand   = device.get("surBrand", "") or ""
+        self._sur_type = device.get("channelKey", "")
+        self._sur_brand = device.get("surBrand", "") or ""
         self._sur_codeset = device.get("surCodeset", "") or ""
-        self._is_sur      = bool(self._sur_brand and self._sur_codeset)
-
-        # Optimistic state tracking for IR devices (no shadow feedback)
-        self._optimistic_on: bool = False
+        self._is_sur = bool(self._sur_brand and self._sur_codeset)
+        self._optimistic_on = False
+        self._profile: dict[str, Any] | None = None
 
         self._attr_unique_id = f"zemote_{device['applianceId']}"
         self._attr_name = None
-
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device["applianceId"])},
             name=device["name"],
@@ -66,8 +81,6 @@ class ZemoteSwitch(SwitchEntity):
     @property
     def is_on(self) -> bool:
         if self._is_sur:
-            # IR devices are one-directional — no shadow feedback.
-            # Track state optimistically based on last command sent.
             return self._optimistic_on
         val = self._hub.get_channel_state(self._serial, self._channel)
         try:
@@ -75,16 +88,47 @@ class ZemoteSwitch(SwitchEntity):
         except (TypeError, ValueError):
             return False
 
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        if self._is_sur:
-            ok = await self._hub.async_send_ir_command(
-                self._serial,
+    async def _load_profile(self) -> dict[str, Any] | None:
+        if self._profile is not None:
+            return self._profile
+        try:
+            self._profile = await self.hass.async_add_executor_job(
+                fetch_remote_profile,
+                self._hub.entry.data.get("identity_id", ""),
                 self._sur_type,
                 self._sur_brand,
                 self._sur_codeset,
-                want_on=True,
             )
-            if ok:
+        except Exception as err:
+            _LOGGER.error("Zemote IR %s: remote profile load failed: %s", self._serial, err)
+            return None
+        return self._profile
+
+    async def _send_ir_power(self, turn_on: bool) -> bool:
+        profile = await self._load_profile()
+        if not profile:
+            return False
+        command = find_power_command(profile["commands"], turn_on)
+        if not command:
+            _LOGGER.error(
+                "Zemote IR %s: no %s power command for %s/%s",
+                self._serial,
+                "ON" if turn_on else "OFF",
+                self._sur_brand,
+                self._sur_codeset,
+            )
+            return False
+        try:
+            code = build_ir_code(command)
+        except ValueError as err:
+            _LOGGER.error("Zemote IR %s: invalid power frame: %s", self._serial, err)
+            return False
+        self._hub.publish(self._serial, {"code": code})
+        return True
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        if self._is_sur:
+            if await self._send_ir_power(True):
                 self._optimistic_on = True
                 self.async_write_ha_state()
         else:
@@ -92,14 +136,7 @@ class ZemoteSwitch(SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         if self._is_sur:
-            ok = await self._hub.async_send_ir_command(
-                self._serial,
-                self._sur_type,
-                self._sur_brand,
-                self._sur_codeset,
-                want_on=False,
-            )
-            if ok:
+            if await self._send_ir_power(False):
                 self._optimistic_on = False
                 self.async_write_ha_state()
         else:
@@ -116,6 +153,70 @@ class ZemoteSwitch(SwitchEntity):
 
     @callback
     def _handle_update(self, reported: dict) -> None:
-        # Wired channels report state back via shadow; IR devices do not
         if not self._is_sur and self._channel in reported:
+            self.async_write_ha_state()
+
+
+class ZemoteLockVacationSwitch(SwitchEntity):
+    """Vacation mode for a Zemote smart lock."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Vacation Mode"
+    _attr_icon = "mdi:airplane"
+
+    def __init__(self, hub: Any, device: dict[str, Any]) -> None:
+        self._hub = hub
+        self._serial = device["serialNumber"]
+        self._device_id = device.get("deviceId") or ""
+        self._identity_id = hub.entry.data.get("identity_id", "")
+        self._optimistic: bool | None = None
+        self._attr_unique_id = f"zemote_{device['applianceId']}_vacation_mode"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, self._serial)})
+
+    @property
+    def is_on(self) -> bool:
+        value = _vacation_from_set(self._hub.device_states.get(self._serial, {}).get("SET"))
+        return value if value is not None else bool(self._optimistic)
+
+    async def _set_vacation(self, enabled: bool) -> None:
+        if not self._device_id:
+            _LOGGER.error("Zemote lock %s: no registered device ID for vacation mode", self._serial)
+            return
+        value = "1" if enabled else "0"
+        uat = f"{self._device_id}<7,0,2,000>[{value}]"
+        self._hub.publish(self._serial, {"UAT": uat})
+        self._optimistic = enabled
+        self.async_write_ha_state()
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_vacation(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_vacation(False)
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{SIGNAL_STATE_UPDATED}_{self._serial}",
+                self._handle_update,
+            )
+        )
+        try:
+            reported = await self.hass.async_add_executor_job(
+                fetch_reported_shadow, self._identity_id, self._serial
+            )
+            parsed = _vacation_from_set(reported.get("SET"))
+            if parsed is not None:
+                self._optimistic = parsed
+                self.async_write_ha_state()
+        except Exception as err:
+            _LOGGER.warning("Zemote lock %s: vacation shadow read failed: %s", self._serial, err)
+
+    @callback
+    def _handle_update(self, reported: dict) -> None:
+        if "SET" in reported:
+            parsed = _vacation_from_set(reported["SET"])
+            if parsed is not None:
+                self._optimistic = parsed
             self.async_write_ha_state()
