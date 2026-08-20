@@ -87,7 +87,6 @@ class ZemoteSwitch(SwitchEntity):
             model=device.get("serialNumber"),
             serial_number=device.get("serialNumber"),
             suggested_area=device.get("roomName") or None,
-            via_device=(DOMAIN, self._serial),
         )
 
     @property
@@ -271,8 +270,6 @@ class ZemoteLockVacationSwitch(SwitchEntity):
                 self._clear_pending()
                 changed = True
             elif uat == "008":
-                # Android treats 008 as an intermediate/busy state and waits
-                # for the next step rather than declaring success.
                 _LOGGER.debug(
                     "Zemote lock %s: vacation update UAT=008; still waiting for SET",
                     self._serial,

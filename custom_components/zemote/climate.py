@@ -1,8 +1,8 @@
 """Zemote AC climate platform.
 
 AC remotes are stateful: the IR frame represents temperature/fan/swing state,
-so Home Assistant must select the matching database row instead of treating
-those controls as independent buttons.
+so Home Assistant selects a matching database row and then follows the module's
+ACParams feedback for the confirmed state.
 """
 from __future__ import annotations
 
@@ -12,11 +12,12 @@ from typing import Any
 from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import DOMAIN, SIGNAL_STATE_UPDATED
 from .ir import (
     ac_fan_modes,
     ac_lookup_fan,
@@ -26,6 +27,7 @@ from .ir import (
     ac_temperatures,
     build_ir_code,
 )
+from .protocol import ac_params_key, parse_ac_params
 from .remote import fetch_remote_profile
 
 _LOGGER = logging.getLogger(__name__)
@@ -66,6 +68,7 @@ class ZemoteACClimate(ClimateEntity):
         self._serial = device["serialNumber"]
         self._identity_id = hub.entry.data.get("identity_id", "")
         self._commands: list[dict[str, Any]] = []
+        self._ac_params_key = ac_params_key(device.get("applianceId"))
 
         self._attr_unique_id = f"zemote_{device['applianceId']}_climate"
         self._attr_hvac_mode = HVACMode.OFF
@@ -83,11 +86,23 @@ class ZemoteACClimate(ClimateEntity):
             model=f"{device.get('surBrand', 'AC')} {device.get('surCodeset', '')}".strip(),
             serial_number=device.get("serialNumber"),
             suggested_area=device.get("roomName") or None,
-            via_device=(DOMAIN, self._serial),
         )
 
     async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{SIGNAL_STATE_UPDATED}_{self._serial}",
+                self._handle_update,
+            )
+        )
         await self._load_profile()
+
+        if self._ac_params_key:
+            existing = self._hub.device_states.get(self._serial, {}).get(self._ac_params_key)
+            if existing is not None:
+                self._apply_ac_params(existing)
+                self.async_write_ha_state()
 
     async def _load_profile(self) -> None:
         try:
@@ -125,7 +140,9 @@ class ZemoteACClimate(ClimateEntity):
         except ValueError as err:
             _LOGGER.error("Zemote AC %s: invalid IR frame for %s: %s", self._serial, description, err)
             return False
-        self._hub.publish(self._serial, {"code": code})
+        if not self._hub.publish(self._serial, {"code": code}):
+            _LOGGER.warning("Zemote AC %s: MQTT unavailable while sending %s", self._serial, description)
+            return False
         _LOGGER.info("Zemote AC %s: sent %s", self._serial, description)
         return True
 
@@ -188,4 +205,41 @@ class ZemoteACClimate(ClimateEntity):
         if self._send(command, f"swing {swing_mode}"):
             self._attr_swing_mode = "on" if swing_on else "off"
             self._attr_hvac_mode = HVACMode.COOL
+            self.async_write_ha_state()
+
+    def _apply_ac_params(self, raw: Any) -> bool:
+        """Apply Android-format ACParams: power + 2-digit temp + fan + swing."""
+        parsed = parse_ac_params(raw)
+        if parsed is None:
+            _LOGGER.debug(
+                "Zemote AC %s: ignoring invalid %s=%r",
+                self._serial,
+                self._ac_params_key,
+                raw,
+            )
+            return False
+
+        power, temperature, fan, swing = parsed
+        self._attr_hvac_mode = HVACMode.COOL if power else HVACMode.OFF
+
+        min_temp = getattr(self, "_attr_min_temp", None)
+        max_temp = getattr(self, "_attr_max_temp", None)
+        if (
+            (min_temp is None or temperature >= min_temp)
+            and (max_temp is None or temperature <= max_temp)
+        ):
+            self._attr_target_temperature = float(temperature)
+
+        fan_candidate = "AUTO" if fan == 0 and "AUTO" in self._attr_fan_modes else str(fan)
+        if fan_candidate in self._attr_fan_modes:
+            self._attr_fan_mode = fan_candidate
+
+        self._attr_swing_mode = "on" if swing else "off"
+        return True
+
+    @callback
+    def _handle_update(self, reported: dict) -> None:
+        if not self._ac_params_key or self._ac_params_key not in reported:
+            return
+        if self._apply_ac_params(reported[self._ac_params_key]):
             self.async_write_ha_state()

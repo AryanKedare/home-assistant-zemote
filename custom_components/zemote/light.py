@@ -1,13 +1,4 @@
-"""Zemote light platform — normal lights + MOODlight (cesrm).
-
-Normal lights  : platform=="light"     → ZemoteLight   (on/off + dimmer)
-MOODlight      : platform=="moodlight" → ZemoteMoodlight (RGB colour wheel)
-
-MOODlight protocol (confirmed from live AWS IoT shadow):
-  key   : MDL
-  value : "RRR,GGG,BBB"  zero-padded 3-digit decimals  e.g. "083,008,126"
-  off   : "000,000,000"
-"""
+"""Zemote light platform — normal lights and MDL-based RGB lights."""
 from __future__ import annotations
 
 import logging
@@ -27,24 +18,11 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, SIGNAL_STATE_UPDATED
+from .protocol import format_mdl, parse_mdl, scale_rgb_to_brightness
 
 _LOGGER = logging.getLogger(__name__)
 
 _DEFAULT_RGB: tuple[int, int, int] = (127, 127, 127)
-
-
-def _mdl_str(r: int, g: int, b: int) -> str:
-    return f"{int(r):03d},{int(g):03d},{int(b):03d}"
-
-
-def _parse_mdl(mdl: str) -> tuple[int, int, int] | None:
-    try:
-        parts = mdl.split(",")
-        if len(parts) != 3:
-            return None
-        return (int(parts[0]), int(parts[1]), int(parts[2]))
-    except (ValueError, AttributeError):
-        return None
 
 
 async def async_setup_entry(
@@ -55,11 +33,16 @@ async def async_setup_entry(
     hub = hass.data[DOMAIN][entry.entry_id]
     entities: list[LightEntity] = []
 
-    for d in hub.devices:
-        if d["platform"] == "light":
-            entities.append(ZemoteLight(hub, d))
-        elif d["platform"] == "moodlight":
-            entities.append(ZemoteMoodlight(hub, d))
+    for device in hub.devices:
+        platform = device.get("platform")
+        if platform == "moodlight" or (platform == "light" and device.get("isRgb")):
+            # rgbData and SUR MOODLIGHT both use the same MDL=RRR,GGG,BBB
+            # protocol in the Android app. Keep the isRgb fallback so an older
+            # stored config entry still exposes RGB correctly if a cloud refresh
+            # is temporarily unavailable during startup.
+            entities.append(ZemoteMoodlight(hub, device))
+        elif platform == "light":
+            entities.append(ZemoteLight(hub, device))
 
     async_add_entities(entities, True)
 
@@ -70,19 +53,19 @@ class ZemoteLight(LightEntity):
     _attr_has_entity_name = False
 
     def __init__(self, hub: Any, device: dict) -> None:
-        self._hub     = hub
-        self._device  = device
-        self._serial  = device["serialNumber"]
+        self._hub = hub
+        self._device = device
+        self._serial = device["serialNumber"]
         self._channel = device["channelKey"]
 
         self._attr_unique_id = f"zemote_{device['applianceId']}"
-        self._attr_name      = device.get("name")
+        self._attr_name = device.get("name")
 
         if device.get("dimmable", False):
-            self._attr_color_mode            = ColorMode.BRIGHTNESS
+            self._attr_color_mode = ColorMode.BRIGHTNESS
             self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
         else:
-            self._attr_color_mode            = ColorMode.ONOFF
+            self._attr_color_mode = ColorMode.ONOFF
             self._attr_supported_color_modes = {ColorMode.ONOFF}
 
         self._attr_device_info = DeviceInfo(
@@ -139,19 +122,18 @@ class ZemoteLight(LightEntity):
 
 
 class ZemoteMoodlight(LightEntity):
-    """MOODlight RGB entity — cesrm serial, MDL = RRR,GGG,BBB protocol."""
+    """MDL-based Zemote RGB light."""
 
-    _attr_has_entity_name        = False
-    _attr_color_mode             = ColorMode.RGB
-    _attr_supported_color_modes  = {ColorMode.RGB}
+    _attr_has_entity_name = False
+    _attr_color_mode = ColorMode.RGB
+    _attr_supported_color_modes = {ColorMode.RGB}
 
     def __init__(self, hub: Any, device: dict) -> None:
-        self._hub    = hub
+        self._hub = hub
         self._serial = device["serialNumber"]
 
-        self._attr_unique_id  = f"zemote_{device['applianceId']}"
-        self._attr_name       = device.get("name", "MOODlight")
-
+        self._attr_unique_id = f"zemote_{device['applianceId']}"
+        self._attr_name = device.get("name", "MOODlight")
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device["applianceId"])},
             name=device.get("name", "MOODlight"),
@@ -162,7 +144,18 @@ class ZemoteMoodlight(LightEntity):
         )
 
         self._rgb: tuple[int, int, int] = _DEFAULT_RGB
-        self._on:  bool                 = False
+        self._on = False
+
+        # Startup PINGs may have populated the hub before entities are created.
+        # Seed from that state instead of always appearing OFF until the next
+        # unsolicited MDL update arrives.
+        existing = parse_mdl(hub.device_states.get(self._serial, {}).get("MDL"))
+        if existing is not None:
+            if existing == (0, 0, 0):
+                self._on = False
+            else:
+                self._rgb = existing
+                self._on = True
 
     @property
     def is_on(self) -> bool:
@@ -174,30 +167,31 @@ class ZemoteMoodlight(LightEntity):
 
     @property
     def brightness(self) -> int:
+        # HA expects an off light to remember its previous brightness so a
+        # later turn_on can restore it.
         return max(self._rgb)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        r, g, b = self._rgb
+        rgb = self._rgb
 
-        if ATTR_RGB_COLOR in kwargs:
-            r, g, b = kwargs[ATTR_RGB_COLOR]
+        requested_rgb = kwargs.get(ATTR_RGB_COLOR)
+        if requested_rgb is not None:
+            rgb = tuple(int(value) for value in requested_rgb)
 
-        if ATTR_BRIGHTNESS in kwargs and ATTR_RGB_COLOR not in kwargs:
-            scale = kwargs[ATTR_BRIGHTNESS] / 255
-            r = round(r * scale)
-            g = round(g * scale)
-            b = round(b * scale)
+        if ATTR_BRIGHTNESS in kwargs:
+            target = int(kwargs[ATTR_BRIGHTNESS])
+            rgb = scale_rgb_to_brightness(rgb, target, fallback=_DEFAULT_RGB)
+            if rgb == (0, 0, 0):
+                await self.async_turn_off()
+                return
 
-        r = max(0, min(255, r))
-        g = max(0, min(255, g))
-        b = max(0, min(255, b))
+        rgb = tuple(max(0, min(255, int(value))) for value in rgb)
+        if rgb == (0, 0, 0):
+            rgb = _DEFAULT_RGB
 
-        if r == 0 and g == 0 and b == 0:
-            r, g, b = _DEFAULT_RGB
-
-        self._rgb = (r, g, b)
-        self._on  = True
-        self._hub.set_channel(self._serial, "MDL", _mdl_str(r, g, b))
+        self._rgb = rgb  # type: ignore[assignment]
+        self._on = True
+        self._hub.set_channel(self._serial, "MDL", format_mdl(self._rgb))
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -219,14 +213,14 @@ class ZemoteMoodlight(LightEntity):
         mdl = reported.get("MDL")
         if mdl is None:
             return
-        parsed = _parse_mdl(mdl)
+        parsed = parse_mdl(mdl)
         if parsed is None:
-            _LOGGER.warning("Zemote MOODlight: bad MDL value '%s'", mdl)
+            _LOGGER.warning("Zemote RGB light: bad MDL value %r", mdl)
             return
-        r, g, b = parsed
-        if r == 0 and g == 0 and b == 0:
+        if parsed == (0, 0, 0):
+            # Preserve the last non-zero RGB for the next turn_on.
             self._on = False
         else:
-            self._on  = True
-            self._rgb = (r, g, b)
+            self._on = True
+            self._rgb = parsed
         self.async_write_ha_state()

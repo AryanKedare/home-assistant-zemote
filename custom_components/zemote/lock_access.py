@@ -67,7 +67,11 @@ def _normalise_number(value: Any) -> int | None:
         return None
 
 
-def fetch_lock_users(identity_id: str, serial: str, creds: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def fetch_lock_users(
+    identity_id: str,
+    serial: str,
+    creds: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Fetch the lock's user/fingerprint registry from Lock_Access_Data."""
     if creds is None:
         _, creds = _credentials(identity_id)
@@ -117,7 +121,11 @@ def fetch_lock_users(identity_id: str, serial: str, creds: dict[str, Any] | None
     )
 
 
-def fetch_lock_log_text(identity_id: str, serial: str, creds: dict[str, Any] | None = None) -> str:
+def fetch_lock_log_text(
+    identity_id: str,
+    serial: str,
+    creds: dict[str, Any] | None = None,
+) -> str:
     """Download the raw per-lock audit log used by the Zemote Android app."""
     if creds is None:
         _, creds = _credentials(identity_id)
@@ -170,9 +178,14 @@ def _parse_log_timestamp(raw: str) -> datetime | None:
 
 
 def parse_lock_log(text: str) -> list[dict[str, Any]]:
-    """Parse Zemote's `<serial>.log` text into newest-first audit records."""
+    """Parse Zemote's `<serial>.log` text into newest-first audit records.
+
+    Zemote timestamps only have minute precision. Preserve the source line
+    index so two otherwise-identical unlocks in the same minute remain
+    distinct and later appended rows sort ahead of earlier rows.
+    """
     records: list[dict[str, Any]] = []
-    for raw_line in str(text or "").splitlines():
+    for source_index, raw_line in enumerate(str(text or "").splitlines()):
         line = raw_line.strip()
         if not line or any(marker in line for marker in ("undefined", "255", "254")):
             continue
@@ -194,14 +207,21 @@ def parse_lock_log(text: str) -> list[dict[str, Any]]:
                 "action": decode_lock_action(parts[2]),
                 "object": obj,
                 "raw_action": parts[2],
+                "source_index": source_index,
             }
         )
 
-    records.sort(key=lambda item: item["timestamp"], reverse=True)
+    records.sort(
+        key=lambda item: (item["timestamp"], item.get("source_index", -1)),
+        reverse=True,
+    )
     return records
 
 
-def _resolve_actor(subject: str, users: list[dict[str, Any]]) -> tuple[str, int | None]:
+def _resolve_actor(
+    subject: str,
+    users: list[dict[str, Any]],
+) -> tuple[str, int | None]:
     if subject.lower() == "manual":
         return "Manual", None
 
@@ -222,7 +242,10 @@ def _resolve_actor(subject: str, users: list[dict[str, Any]]) -> tuple[str, int 
     return subject, None
 
 
-def enrich_unlocks(records: list[dict[str, Any]], users: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def enrich_unlocks(
+    records: list[dict[str, Any]],
+    users: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Return unlock-only records with lock user IDs resolved to names."""
     unlocks: list[dict[str, Any]] = []
     for record in records:
@@ -241,6 +264,17 @@ def enrich_unlocks(records: list[dict[str, Any]], users: list[dict[str, Any]]) -
         )
         unlocks.append(enriched)
     return unlocks
+
+
+def unlock_record_key(event: dict[str, Any]) -> tuple[Any, ...]:
+    """Return a stable-enough identity for one parsed S3 audit record."""
+    return (
+        event.get("source_index"),
+        event.get("timestamp"),
+        event.get("subject"),
+        event.get("raw_action"),
+        event.get("object"),
+    )
 
 
 def fetch_lock_access_snapshot(identity_id: str, serial: str) -> dict[str, Any]:

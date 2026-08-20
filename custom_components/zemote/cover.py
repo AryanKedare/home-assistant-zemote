@@ -1,7 +1,6 @@
 """Zemote cover platform — curtain / blind channels."""
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from homeassistant.components.cover import CoverEntity, CoverEntityFeature
@@ -12,8 +11,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, SIGNAL_STATE_UPDATED
-
-_LOGGER = logging.getLogger(__name__)
+from .protocol import cover_is_closed
 
 
 async def async_setup_entry(
@@ -22,11 +20,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     hub = hass.data[DOMAIN][entry.entry_id]
-    covers = [
-        ZemoteCover(hub, d)
-        for d in hub.devices
-        if d["platform"] == "cover"
-    ]
+    covers = [ZemoteCover(hub, device) for device in hub.devices if device["platform"] == "cover"]
     async_add_entities(covers, True)
 
 
@@ -41,14 +35,13 @@ class ZemoteCover(CoverEntity):
     _attr_has_entity_name = True
 
     def __init__(self, hub: Any, device: dict) -> None:
-        self._hub     = hub
-        self._device  = device
-        self._serial  = device["serialNumber"]
+        self._hub = hub
+        self._device = device
+        self._serial = device["serialNumber"]
         self._channel = device["channelKey"]
 
         self._attr_unique_id = f"zemote_{device['applianceId']}"
         self._attr_name = None
-
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device["applianceId"])},
             name=device["name"],
@@ -56,15 +49,13 @@ class ZemoteCover(CoverEntity):
             model=device.get("serialNumber"),
             serial_number=device.get("serialNumber"),
             suggested_area=device.get("roomName") or None,
-            via_device=(DOMAIN, self._serial),
         )
 
     @property
     def is_closed(self) -> bool | None:
-        val = self._hub.get_channel_state(self._serial, self._channel)
-        if val is None:
-            return None
-        return str(val).lower() == "close"
+        return cover_is_closed(
+            self._hub.get_channel_state(self._serial, self._channel)
+        )
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         self._hub.set_channel(self._serial, self._channel, "open")

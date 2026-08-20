@@ -7,7 +7,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from homeassistant.components.lock import DOMAIN as LOCK_DOMAIN
-from homeassistant.components.logbook import async_log_entry
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE
@@ -19,7 +18,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator, UpdateFailed
 
 from .const import DOMAIN, EVENT_LOCK_ACCESS, SIGNAL_STATE_UPDATED
-from .lock_access import fetch_lock_access_snapshot
+from .lock_access import fetch_lock_access_snapshot, unlock_record_key
 from .shadow import fetch_reported_shadow
 
 _LOGGER = logging.getLogger(__name__)
@@ -101,9 +100,8 @@ class ZemoteLockAccessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._hub = hub
         self._serial = device["serialNumber"]
         self._lock_unique_id = f"zemote_{device['applianceId']}"
-        self._lock_name = str(device.get("name") or "Zemote Lock")
         self._identity_id = hub.entry.data.get("identity_id", "")
-        self._last_unlock_time = None
+        self._seen_unlock_keys: set[tuple[Any, ...]] | None = None
         super().__init__(
             hass,
             _LOGGER,
@@ -129,29 +127,6 @@ class ZemoteLockAccessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             target["device_id"] = registry_entry.device_id
         return target
 
-    def _write_activity_entry(self, event_data: dict[str, Any]) -> None:
-        """Write a standard HA Logbook entry tied to the lock entity."""
-        entity_id = event_data.get("entity_id")
-        if not entity_id:
-            _LOGGER.debug(
-                "Zemote lock %s: no lock entity_id available for Activity entry",
-                self._serial,
-            )
-            return
-
-        actor = str(
-            event_data.get("actor") or event_data.get("subject") or "Unknown"
-        ).strip() or "Unknown"
-        state = self.hass.states.get(entity_id)
-        name = state.name if state is not None else self._lock_name
-        async_log_entry(
-            self.hass,
-            name,
-            f"unlocked by {actor}",
-            DOMAIN,
-            entity_id,
-        )
-
     async def _async_update_data(self) -> dict[str, Any]:
         try:
             data = await self.hass.async_add_executor_job(
@@ -162,20 +137,31 @@ class ZemoteLockAccessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:
             raise UpdateFailed(f"Could not refresh Zemote lock access data: {err}") from err
 
-        latest = data.get("latest_unlock")
-        if latest is not None:
-            latest_time = latest.get("timestamp")
-            if self._last_unlock_time is None:
-                self._last_unlock_time = latest_time
-            elif latest_time is not None and latest_time > self._last_unlock_time:
-                self._last_unlock_time = latest_time
+        unlocks = data.get("unlocks", [])
+        current_keys = {unlock_record_key(event) for event in unlocks}
+
+        if self._seen_unlock_keys is None:
+            # Seed on first refresh. Historical rows should populate the sensor,
+            # not replay into Activity when Home Assistant starts.
+            self._seen_unlock_keys = current_keys
+        else:
+            new_unlocks = [
+                event
+                for event in unlocks
+                if unlock_record_key(event) not in self._seen_unlock_keys
+            ]
+
+            # `unlocks` is newest-first. Fire oldest-first so multiple unlocks
+            # that arrived between two polls appear in chronological order.
+            for latest in reversed(new_unlocks):
                 event_data = {
                     "serial_number": self._serial,
                     **self._event_target(),
                     **_event_attrs(latest, self.hass.config.time_zone),
                 }
                 self.hass.bus.async_fire(EVENT_LOCK_ACCESS, event_data)
-                self._write_activity_entry(event_data)
+
+            self._seen_unlock_keys = current_keys
 
         if data.get("users_error"):
             _LOGGER.debug(

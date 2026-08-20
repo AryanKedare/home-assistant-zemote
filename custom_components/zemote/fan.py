@@ -1,7 +1,6 @@
 """Zemote fan platform — F1/F2 channels with 3-step speed control (1, 3, 5)."""
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
@@ -13,10 +12,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, SIGNAL_STATE_UPDATED
 
-_LOGGER = logging.getLogger(__name__)
-
 SPEED_STEPS = [1, 3, 5]
-NUM_SPEEDS  = len(SPEED_STEPS)
+NUM_SPEEDS = len(SPEED_STEPS)
 
 
 def _pct_to_speed(percentage: int) -> int:
@@ -29,7 +26,7 @@ def _pct_to_speed(percentage: int) -> int:
 def _speed_to_pct(speed: int) -> int:
     if speed <= 0:
         return 0
-    nearest = min(SPEED_STEPS, key=lambda s: abs(s - speed))
+    nearest = min(SPEED_STEPS, key=lambda item: abs(item - speed))
     idx = SPEED_STEPS.index(nearest)
     return round((idx + 1) * 100 / NUM_SPEEDS)
 
@@ -40,24 +37,20 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     hub = hass.data[DOMAIN][entry.entry_id]
-    fans = [
-        ZemoteFan(hub, d)
-        for d in hub.devices
-        if d["platform"] == "fan"
-    ]
+    fans = [ZemoteFan(hub, device) for device in hub.devices if device["platform"] == "fan"]
     async_add_entities(fans, True)
 
 
 class ZemoteFan(FanEntity):
-    """Represents a Zemote fan — 3 speeds (low/medium/high) via odd shadow values."""
+    """Represents a Zemote fan — 3 speeds (low/medium/high)."""
 
     _enable_turn_on_off_backwards_compat = False
     _attr_has_entity_name = True
 
     def __init__(self, hub: Any, device: dict) -> None:
-        self._hub     = hub
-        self._device  = device
-        self._serial  = device["serialNumber"]
+        self._hub = hub
+        self._device = device
+        self._serial = device["serialNumber"]
         self._channel = device["channelKey"]
 
         self._attr_unique_id = f"zemote_{device['applianceId']}"
@@ -76,7 +69,6 @@ class ZemoteFan(FanEntity):
             model=device.get("serialNumber"),
             serial_number=device.get("serialNumber"),
             suggested_area=device.get("roomName") or None,
-            via_device=(DOMAIN, self._serial),
         )
 
     @property
