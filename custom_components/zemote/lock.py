@@ -59,7 +59,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
-from .const import DOMAIN, SIGNAL_STATE_UPDATED
+from .const import DOMAIN, EVENT_LOCK_ACCESS, SIGNAL_STATE_UPDATED
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -132,6 +132,11 @@ class ZemoteLock(LockEntity):
         self._vacation: str | None = None
         self._nlk_last: str | None = None
 
+        # Access attribution populated by the cloud audit log coordinator.
+        self._last_unlock_method: str | None = None
+        self._last_unlock_user_id: int | None = None
+        self._last_unlock_timestamp: str | None = None
+
         # Spurious-unlock guard — see module docstring.
         self._nlk_processed: str | None = None
         self._unlock_pending: bool = False
@@ -159,6 +164,12 @@ class ZemoteLock(LockEntity):
             attrs["nlk_last_response"] = self._nlk_last
         if self._device_id:
             attrs["device_id"] = self._device_id
+        if self._last_unlock_method is not None:
+            attrs["last_unlock_method"] = self._last_unlock_method
+        if self._last_unlock_user_id is not None:
+            attrs["last_unlock_user_id"] = self._last_unlock_user_id
+        if self._last_unlock_timestamp is not None:
+            attrs["last_unlock_timestamp"] = self._last_unlock_timestamp
         return attrs
 
     # ── Actions ─────────────────────────────────────────────
@@ -174,6 +185,11 @@ class ZemoteLock(LockEntity):
 
         await self._enforce_home_network()
 
+        # The cloud audit log will later refine this to the registered Zemote
+        # user name. Until then, make the immediate HA-originated transition
+        # attributable instead of leaving changed_by empty.
+        self._attr_changed_by = "Home Assistant"
+        self._last_unlock_method = "DEVICE ID"
         self._unlock_pending = True
         _LOGGER.info("Zemote lock %s: publishing NLK=%s", self._serial, self._device_id)
         self._hub.publish(self._serial, {"NLK": self._device_id})
@@ -319,10 +335,31 @@ class ZemoteLock(LockEntity):
     async def async_lock(self, **kwargs: Any) -> None:
         """Hardware auto-relocks — just reset HA state immediately."""
         self._cancel_relock()
+        self._attr_changed_by = None
         self._locked = True
         self.async_write_ha_state()
 
-    # ── Update handler ────────────────────────────────────────
+    # ── Update handlers ───────────────────────────────────────
+
+    @callback
+    def _handle_access_event(self, event: Any) -> None:
+        """Apply cloud audit attribution to this lock entity."""
+        data = event.data
+        if data.get("serial_number") != self._serial:
+            return
+
+        actor = str(data.get("actor") or data.get("subject") or "Unknown").strip()
+        method = str(data.get("method") or "UNKNOWN").strip()
+        # Only rewrite LockEntity.changed_by while the entity is currently
+        # unlocked. The S3 audit record can arrive after the optimistic
+        # auto-relock, and attributing an already-locked state to the prior
+        # user would be misleading. Activity still gets the detailed event.
+        if not self._locked:
+            self._attr_changed_by = actor or "Unknown"
+        self._last_unlock_method = method or "UNKNOWN"
+        self._last_unlock_user_id = data.get("lock_user_id")
+        self._last_unlock_timestamp = data.get("timestamp")
+        self.async_write_ha_state()
 
     @callback
     def _handle_update(self, reported: dict) -> None:
@@ -399,6 +436,7 @@ class ZemoteLock(LockEntity):
     @callback
     def _do_relock(self, _now: Any) -> None:
         _LOGGER.info("Zemote lock %s: auto-relocking", self._serial)
+        self._attr_changed_by = None
         self._locked = True
         self._relock_cancel = None
         self.async_write_ha_state()
@@ -417,6 +455,9 @@ class ZemoteLock(LockEntity):
                 f"{SIGNAL_STATE_UPDATED}_{self._serial}",
                 self._handle_update,
             )
+        )
+        self.async_on_remove(
+            self.hass.bus.async_listen(EVENT_LOCK_ACCESS, self._handle_access_event)
         )
         # NOTE: Intentionally no shadow/get here.
         # A get/accepted response replays the last stored NLK from AWS IoT,

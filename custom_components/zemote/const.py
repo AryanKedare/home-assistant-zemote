@@ -2,8 +2,8 @@
 
 DOMAIN = "zemote"
 
-# Keep the existing config-entry schema version. The 1.3 changes are runtime
-# compatible with existing entries and do not require rewriting entry.data.
+# Keep the existing config-entry schema version. Runtime-compatible additions
+# do not require rewriting entry.data.
 CONFIG_VERSION = 6
 
 # AWS
@@ -13,10 +13,12 @@ AWS_IOT_ENDPOINT = "adw6e1ab8zihe-ats.iot.ap-southeast-1.amazonaws.com"
 IDENTITY_POOL_ID = "ap-southeast-1:e1070201-318a-4cbd-a07e-f8c90bf81af5"
 IOT_POLICY_NAME = "zemote_policy"
 
-# DynamoDB table names
+# DynamoDB / S3 names recovered from the Zemote Android app.
 TABLE_MASTER = "Master"
 TABLE_MODULE_DATA = "Module_Data"
 TABLE_ROOM = "Room"
+TABLE_LOCK_ACCESS = "Lock_Access_Data"
+LOCK_LOG_BUCKET = "zemotesmartlocklogs"
 
 # Android DynamoDBMapper table names and the command-array attribute used by
 # the normal remote-control screen.
@@ -37,6 +39,7 @@ IR_POWER_TOGGLE_FUNCTIONS = ["power", "pwr"]
 
 PLATFORMS = ["light", "switch", "fan", "cover", "lock", "sensor", "climate"]
 SIGNAL_STATE_UPDATED = "zemote_state_updated"
+EVENT_LOCK_ACCESS = f"{DOMAIN}_lock_access"
 
 DIMMER_NA = "NA"
 DIMMER_YES = "1"
