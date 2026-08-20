@@ -91,8 +91,6 @@ async def _async_refresh_entry_data(hass: HomeAssistant, entry: ConfigEntry) -> 
         return
 
     try:
-        # Imported lazily to avoid pulling config-flow code into module import
-        # time and to keep the existing discovery implementation authoritative.
         from .config_flow import _fetch_account_data
 
         refreshed = await hass.async_add_executor_job(_fetch_account_data, email)
@@ -219,15 +217,12 @@ class ZemoteHub:
                 keyfile=key_file.name,
                 tls_version=ssl.PROTOCOL_TLS_CLIENT,
             )
-            # loop_start() owns automatic reconnects.  Keep one reconnect owner
-            # and restore subscriptions from _on_connect after every reconnect.
             client.reconnect_delay_set(min_delay=1, max_delay=30)
 
             client.on_connect = self._on_connect
             client.on_disconnect = self._on_disconnect
             client.on_message = self._on_shadow_message
 
-            # keepalive=300 reduces AWS IoT idle-disconnect frequency.
             client.connect(AWS_IOT_ENDPOINT, port=8883, keepalive=300)
             client.loop_start()
 
@@ -263,12 +258,8 @@ class ZemoteHub:
             _LOGGER.error("Zemote MQTT connect failed rc=%s", rc_or_reason)
             return
 
-        # AWS IoT clean sessions lose subscriptions after reconnect, therefore
-        # subscribe from the connect callback every time.
         self._subscribe_all(client)
 
-        # self._mqtt is assigned only after the first successful connection.
-        # On later Paho reconnects refresh non-lock state as well.
         if self._mqtt is client:
             self._ping_all(client)
             _LOGGER.info("Zemote: MQTT reconnected; subscriptions restored")
@@ -342,8 +333,6 @@ class ZemoteHub:
             if isinstance(reported, str):
                 reported = json.loads(reported)
 
-            # Skip messages that carry no reported state — these are just AWS IoT
-            # echoing back our desired payload. Acting on them would corrupt state.
             if not reported:
                 _LOGGER.debug("Zemote: skipping no-reported message on %s", serial)
                 return
@@ -353,11 +342,38 @@ class ZemoteHub:
                 **self.device_states.get(serial, {}),
                 **reported,
             }
+
+            # Keep AWS shadow metadata out of device_states, but forward it to
+            # entity listeners. A fresh per-field timestamp lets the lock
+            # distinguish a real physical unlock report from an old NLK value
+            # replayed inside a later get/update response.
+            metadata = outer.get("metadata", {})
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except json.JSONDecodeError:
+                    metadata = {}
+            reported_metadata = (
+                metadata.get("reported", {}) if isinstance(metadata, dict) else {}
+            )
+            field_timestamps: dict[str, Any] = {}
+            if isinstance(reported_metadata, dict):
+                for key, value in reported_metadata.items():
+                    if isinstance(value, dict) and "timestamp" in value:
+                        field_timestamps[key] = value.get("timestamp")
+
+            dispatch_reported = dict(reported)
+            dispatch_reported["__zemote_shadow_context__"] = {
+                "topic": message.topic,
+                "timestamp": outer.get("timestamp"),
+                "version": outer.get("version"),
+                "field_timestamps": field_timestamps,
+            }
             self.hass.loop.call_soon_threadsafe(
                 async_dispatcher_send,
                 self.hass,
                 f"{SIGNAL_STATE_UPDATED}_{serial}",
-                reported,
+                dispatch_reported,
             )
         except Exception as err:
             _LOGGER.error("Zemote shadow parse error [%s]: %s", message.topic, err)

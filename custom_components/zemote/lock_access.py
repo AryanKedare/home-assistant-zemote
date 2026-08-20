@@ -164,12 +164,19 @@ def decode_lock_action(raw: str) -> str:
 
 
 def _parse_log_timestamp(raw: str) -> datetime | None:
-    """Parse HH.MM.DD.MM.YY timestamps exactly as the Android app does."""
+    """Parse Zemote's MM.HH.DD.MM.YY lock-log timestamp.
+
+    The Android app splits the dotted timestamp and formats part 1 followed by
+    part 0 as ``HHmm``. In other words, the wire format is minute first, then
+    hour. Treating it as HH.MM caused every unlock whose minute was >23 to be
+    discarded as an invalid hour, which made physical fingerprint/PIN audit
+    events appear to stop updating for long stretches.
+    """
     parts = str(raw or "").strip().split(".")
     if len(parts) < 5:
         return None
     try:
-        hour, minute, day, month, year = (int(part) for part in parts[:5])
+        minute, hour, day, month, year = (int(part) for part in parts[:5])
         if year < 100:
             year += 2000
         return datetime(year, month, day, hour, minute)
@@ -177,12 +184,31 @@ def _parse_log_timestamp(raw: str) -> datetime | None:
         return None
 
 
+def _source_is_newest_first(records: list[dict[str, Any]]) -> bool:
+    """Infer whether the raw S3 file is newest-first or oldest-first.
+
+    Zemote rewrites the whole S3 object, and deployments can contain either
+    ordering. Use the first pair with different minute timestamps rather than
+    assuming that a larger source line number always means a newer event.
+    """
+    for left, right in zip(records, records[1:]):
+        left_time = left.get("timestamp")
+        right_time = right.get("timestamp")
+        if left_time == right_time:
+            continue
+        return bool(left_time and right_time and left_time > right_time)
+    # If every row is in the same minute there is no timestamp signal. Keep the
+    # raw order, which is safer than inventing a reverse ordering.
+    return True
+
+
 def parse_lock_log(text: str) -> list[dict[str, Any]]:
     """Parse Zemote's `<serial>.log` text into newest-first audit records.
 
-    Zemote timestamps only have minute precision. Preserve the source line
-    index so two otherwise-identical unlocks in the same minute remain
-    distinct and later appended rows sort ahead of earlier rows.
+    Zemote timestamps only have minute precision. The raw file order is used as
+    the tie-breaker, but its direction is inferred from neighbouring timestamps
+    so a newest-first S3 rewrite does not make an older same-minute DEVICE ID
+    row outrank a newer fingerprint/PIN row.
     """
     records: list[dict[str, Any]] = []
     for source_index, raw_line in enumerate(str(text or "").splitlines()):
@@ -211,8 +237,14 @@ def parse_lock_log(text: str) -> list[dict[str, Any]]:
             }
         )
 
+    newest_first_source = _source_is_newest_first(records)
     records.sort(
-        key=lambda item: (item["timestamp"], item.get("source_index", -1)),
+        key=lambda item: (
+            item["timestamp"],
+            -item.get("source_index", -1)
+            if newest_first_source
+            else item.get("source_index", -1),
+        ),
         reverse=True,
     )
     return records
@@ -267,9 +299,15 @@ def enrich_unlocks(
 
 
 def unlock_record_key(event: dict[str, Any]) -> tuple[Any, ...]:
-    """Return a stable-enough identity for one parsed S3 audit record."""
+    """Return an event identity that survives S3 line reordering/reindexing.
+
+    `source_index` is deliberately excluded. Zemote rewrites the S3 object, so
+    adding a row can move every existing line and would otherwise replay old
+    unlocks as if they were new. Multiplicity is tracked by the coordinator,
+    allowing two otherwise-identical unlocks in the same minute to remain
+    distinct without using an unstable line number.
+    """
     return (
-        event.get("source_index"),
         event.get("timestamp"),
         event.get("subject"),
         event.get("raw_action"),

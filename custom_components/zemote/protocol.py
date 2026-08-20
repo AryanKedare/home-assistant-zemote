@@ -78,3 +78,37 @@ def cover_is_closed(value: Any) -> bool | None:
     if text == "open":
         return False
     return None
+
+
+def shadow_field_is_fresh(
+    message_timestamp: Any,
+    field_timestamp: Any,
+    *,
+    previous_timestamp: Any = None,
+    max_age_seconds: int = 15,
+) -> bool:
+    """Return whether a reported shadow field was updated by this live message.
+
+    AWS Thing Shadow update responses can include the entire persisted reported
+    document.  The top-level timestamp therefore being current is not enough to
+    prove a particular field changed now.  Its metadata timestamp must also be
+    recent and newer than the last field timestamp we processed.
+    """
+    try:
+        message_ts = float(message_timestamp)
+        field_ts = float(field_timestamp)
+    except (TypeError, ValueError):
+        return False
+
+    age = message_ts - field_ts
+    if age < 0 or age > max(0, int(max_age_seconds)):
+        return False
+
+    if previous_timestamp is not None:
+        try:
+            if field_ts <= float(previous_timestamp):
+                return False
+        except (TypeError, ValueError):
+            pass
+
+    return True
