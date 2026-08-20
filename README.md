@@ -1,97 +1,88 @@
-# Zemote Home Assistant Integration
+# Zemote for Home Assistant
 
-[![GitHub license](https://img.shields.io/github/license/AryanKedare/home-assistant-zemote.svg)](https://github.com/AryanKedare/home-assistant-zemote/blob/home-assistant-zemote/LICENSE)
-[![GitHub issues](https://img.shields.io/github/issues/AryanKedare/home-assistant-zemote.svg)](https://github.com/AryanKedare/home-assistant-zemote/issues/)
-[![GitHub pull-requests](https://img.shields.io/github/issues-pr/AryanKedare/home-assistant-zemote.svg)](https://github.com/AryanKedare/home-assistant-zemote/pulls/)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](http://makeapullrequest.com)
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
-
-[![GitHub watchers](https://img.shields.io/github/watchers/AryanKedare/home-assistant-zemote.svg?style=social&label=Watch)](https://github.com/AryanKedare/home-assistant-zemote/watchers/)
-[![GitHub forks](https://img.shields.io/github/forks/AryanKedare/home-assistant-zemote.svg?style=social&label=Fork)](https://github.com/AryanKedare/home-assistant-zemote/network/)
-[![GitHub stars](https://img.shields.io/github/stars/AryanKedare/home-assistant-zemote.svg?style=social&label=Star)](https://github.com/AryanKedare/home-assistant-zemote/stargazers/)
-
-If you find this integration useful, please give it a ⭐ or fork it and contribute!
-
-# Zemote Integration Documentation
+[![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz/)
+[![GitHub issues](https://img.shields.io/github/issues/AryanKedare/home-assistant-zemote.svg)](https://github.com/AryanKedare/home-assistant-zemote/issues)
 
 <p align="center">
-    <img src="zemote.png" width="50%">
+  <img src="zemote.png" width="280" alt="Zemote">
 </p>
 
-The **Zemote** integration connects your [Zemote](https://www.zemote.in/) smart home devices to Home Assistant. It gives you real-time, cloud-push control over your lights, fans, switches, and covers — all from the Home Assistant UI.
+An unofficial, community-maintained Home Assistant integration for Zemote smart-home devices. It connects to the same Zemote cloud services used by the mobile app and exposes supported devices as native Home Assistant entities.
 
-## Supported Platforms
+> [!IMPORTANT]
+> This project is not affiliated with or endorsed by Zemote. Cloud APIs, device firmware, or account behavior can change without notice and may require updates to this integration.
 
-| Platform | Description |
-|----------|-------------|
-| `light`  | Dimmable and non-dimmable lights (type prefix `L*`) |
-| `switch` | Switches, TV, AC, DTH, DVD, Home Theatre, Projector, and Moodlight |
-| `fan`    | Fans with speed control (type prefix `F*`) |
-| `cover`  | Curtains / blinds |
-| `smart lock`  | Door Unlock |
+## Supported entities
 
-## Prerequisites
+| Home Assistant entity | Zemote support |
+| --- | --- |
+| `light` | On/off lights, dimming, RGB and MOODlight control |
+| `fan` | On/off and speed control |
+| `switch` | Relay modules and supported IR appliances such as TV, DTH, DVD/Blu-ray, Home Theatre and Projector |
+| `cover` | Curtains/blinds with open, close and stop |
+| `climate` | AC power, target temperature, fan and swing control with `ACParams` feedback |
+| `lock` | Smart-lock unlock, live physical-unlock state, automatic relock state and vacation mode |
+| `sensor` | Lock battery, Last Unlock and registered fingerprint-slot summary |
 
-- A working **Zemote account** with devices already set up in the Zemote app
-- Home Assistant version **2023.1** or later (recommended)
-- [HACS](https://hacs.xyz/) installed (for easy installation)
+## Installation
 
-## Installation Guide
+### HACS custom repository (recommended)
 
-### ⚡ One-liner (Quickest)
+1. Open **HACS** in Home Assistant.
+2. Go to **Integrations** and open **Custom repositories**.
+3. Add `https://github.com/AryanKedare/home-assistant-zemote` as an **Integration** repository.
+4. Search for **Zemote** and install it.
+5. Restart Home Assistant.
 
-Run this command in your Home Assistant terminal or SSH session:
+### Optional installer
+
+The repository also contains `install.sh` for Home Assistant installations with shell access. Review the script before running it, then use:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/AryanKedare/home-assistant-zemote/ha-zemote/install.sh)
 ```
 
-If your HA config is not at `/config`, pass the path as an argument:
+If your Home Assistant configuration directory is not `/config`, pass it as the first argument:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/AryanKedare/home-assistant-zemote/ha-zemote/install.sh) /your/config/path
+bash <(curl -fsSL https://raw.githubusercontent.com/AryanKedare/home-assistant-zemote/ha-zemote/install.sh) /path/to/homeassistant/config
 ```
 
-Then **restart Home Assistant** and proceed to [Configuration](#configuration).
+### Manual installation
 
-### Via HACS (Recommended)
+Copy the contents of `custom_components/zemote` into:
 
-1. Open **HACS** in Home Assistant
-2. Go to **Integrations** → click the three-dot menu → **Custom repositories**
-3. Add `https://github.com/AryanKedare/home-assistant-zemote` with category **Integration**
-4. Search for **Zemote** and click **Download**
-5. Restart Home Assistant
+```text
+<home-assistant-config>/custom_components/zemote/
+```
 
-### Manual Installation
-
-1. Download or clone the `home-assistant-zemote` branch of this repository
-2. Copy the `custom_components/zemote` folder into your HA `config/custom_components/` directory
-3. Restart Home Assistant
+Restart Home Assistant after installing or updating the integration.
 
 ## Configuration
 
-After installation, add the integration via the Home Assistant UI:
+1. Open **Settings -> Devices & services**.
+2. Select **Add Integration**.
+3. Search for **Zemote**.
+4. Enter your Zemote account credentials and complete setup.
 
-1. Go to **Settings** → **Devices & Services** → **Add Integration**
-2. Search for **Zemote**
-3. Follow the setup flow — your Zemote identity will be fetched and your devices discovered automatically
+## Troubleshooting
 
-## Dependencies
+Start by reloading the Zemote integration from **Settings -> Devices & services**. For lock attribution issues, compare the **Last Unlock** sensor and its `recent_unlocks` attributes with the Zemote app's lock history.
 
-The following Python packages are required and installed automatically:
+When reporting a bug, include:
 
-- [`boto3 >= 1.26.0`](https://pypi.org/project/boto3/) — AWS SDK for Cognito & IoT
-- [`paho-mqtt >= 2.0.0`](https://pypi.org/project/paho-mqtt/) — MQTT client
-- [`certifi >= 2023.0.0`](https://pypi.org/project/certifi/) — CA certificates for TLS
+- Home Assistant version
+- Zemote integration version
+- affected entity type and device model/serial prefix
+- relevant Home Assistant log lines with credentials or personal data removed
+- exact steps to reproduce the problem
 
-## Pull Requests Workflow
+Report issues at: https://github.com/AryanKedare/home-assistant-zemote/issues
 
-1. **Fork the project**: Fork the `home-assistant-zemote` branch to your own GitHub account
-2. **Start development**: Make your changes on the forked branch
-3. **Commit changes**: Push your changes to your fork
-4. **Create a Pull Request**: Open a PR targeting the `home-assistant-zemote` branch
-5. **Review**: PRs will be reviewed before merging
+## Changelog
 
-## Issue Feedback
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
-You can report bugs or request features via **[GitHub Issues](https://github.com/AryanKedare/home-assistant-zemote/issues/)**.
+## License
+
+Released under the [MIT License](LICENSE).

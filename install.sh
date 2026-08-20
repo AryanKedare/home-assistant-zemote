@@ -1,90 +1,98 @@
 #!/usr/bin/env bash
-# install.sh — Install the home-assistant-zemote custom integration
+# Install the Zemote custom integration into a Home Assistant config directory.
 # Usage: bash install.sh [/path/to/homeassistant/config]
 
 set -euo pipefail
 
 REPO_URL="https://github.com/AryanKedare/home-assistant-zemote"
+BRANCH="ha-zemote"
 INTEGRATION_NAME="zemote"
 CONFIG_DIR="${1:-/config}"
 CUSTOM_COMPONENTS_DIR="${CONFIG_DIR}/custom_components"
 DEST_DIR="${CUSTOM_COMPONENTS_DIR}/${INTEGRATION_NAME}"
 TMP_DIR="$(mktemp -d)"
 
-# ── Colours ───────────────────────────────────────────────────────────────────
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
-info()    { echo -e "${CYAN}[INFO]${NC}  $*"; }
-success() { echo -e "${GREEN}[OK]${NC}    $*"; }
-warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-error()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
-# ── Dependency check ──────────────────────────────────────────────────────────
+info() { printf '[INFO] %s\n' "$*"; }
+ok() { printf '[ OK ] %s\n' "$*"; }
+fail() {
+  printf '[ERROR] %s\n' "$*" >&2
+  exit 1
+}
+
 for cmd in curl unzip; do
-  command -v "$cmd" &>/dev/null || error "'$cmd' is required but not installed."
+  command -v "$cmd" >/dev/null 2>&1 || fail "'$cmd' is required but not installed."
 done
 
-# ── Verify config dir ─────────────────────────────────────────────────────────
-if [[ ! -d "$CONFIG_DIR" ]]; then
-  error "Config directory '$CONFIG_DIR' does not exist. Pass the correct path as the first argument."
-fi
+[[ -d "$CONFIG_DIR" ]] || fail "Config directory '$CONFIG_DIR' does not exist."
+mkdir -p "$CUSTOM_COMPONENTS_DIR"
 
-# ── Create custom_components if needed ────────────────────────────────────────
-if [[ ! -d "$CUSTOM_COMPONENTS_DIR" ]]; then
-  info "Creating '$CUSTOM_COMPONENTS_DIR'..."
-  mkdir -p "$CUSTOM_COMPONENTS_DIR"
-fi
-
-# ── Download latest ZIP from GitHub ──────────────────────────────────────────
-ZIP_URL="${REPO_URL}/archive/refs/heads/ha-zemote.zip"
 ZIP_FILE="${TMP_DIR}/zemote.zip"
+ZIP_URL="${REPO_URL}/archive/refs/heads/${BRANCH}.zip"
 
-info "Downloading ${REPO_URL}..."
-curl -fsSL "$ZIP_URL" -o "$ZIP_FILE" \
-  || error "Download failed. Check your internet connection or verify the repository URL."
-success "Download complete."
-
-# ── Extract ───────────────────────────────────────────────────────────────────
-info "Extracting archive..."
+info "Downloading Zemote integration from ${REPO_URL} (${BRANCH})..."
+curl -fsSL "$ZIP_URL" -o "$ZIP_FILE" || fail "Download failed."
 unzip -q "$ZIP_FILE" -d "$TMP_DIR"
-success "Extraction complete."
 
-# ── Locate the integration folder inside the extracted archive ────────────────
-# Handles repos where the component lives at:
-#   root/custom_components/<name>/  (standard layout)
-#   root/<name>/                    (flat layout)
-EXTRACTED_ROOT="${TMP_DIR}/home-assistant-zemote-ha-zemote"
+EXTRACTED_ROOT="${TMP_DIR}/home-assistant-zemote-${BRANCH}"
+[[ -d "$EXTRACTED_ROOT" ]] || fail "Unexpected GitHub archive layout."
 
 if [[ -d "${EXTRACTED_ROOT}/custom_components/${INTEGRATION_NAME}" ]]; then
   SRC_DIR="${EXTRACTED_ROOT}/custom_components/${INTEGRATION_NAME}"
-elif [[ -d "${EXTRACTED_ROOT}/${INTEGRATION_NAME}" ]]; then
-  SRC_DIR="${EXTRACTED_ROOT}/${INTEGRATION_NAME}"
+elif [[ -f "${EXTRACTED_ROOT}/manifest.json" ]]; then
+  SRC_DIR="$EXTRACTED_ROOT"
 else
-  # Fallback: look for any folder containing manifest.json
-  SRC_DIR="$(find "$EXTRACTED_ROOT" -name "manifest.json" -exec dirname {} \; | head -1)"
-  [[ -n "$SRC_DIR" ]] || error "Could not locate the integration folder in the repository."
+  fail "Could not locate the Zemote integration files."
 fi
 
-info "Found integration at: ${SRC_DIR}"
+RUNTIME_FILES=(
+  "__init__.py"
+  "climate.py"
+  "config_flow.py"
+  "const.py"
+  "cover.py"
+  "fan.py"
+  "ir.py"
+  "light.py"
+  "lock.py"
+  "lock_access.py"
+  "manifest.json"
+  "protocol.py"
+  "remote.py"
+  "sensor.py"
+  "shadow.py"
+  "strings.json"
+  "switch.py"
+)
 
-# ── Install ───────────────────────────────────────────────────────────────────
+for file in "${RUNTIME_FILES[@]}"; do
+  [[ -f "${SRC_DIR}/${file}" ]] || fail "Required integration file is missing: ${file}"
+done
+
 if [[ -d "$DEST_DIR" ]]; then
-  warn "Existing installation found at '${DEST_DIR}'. Overwriting..."
+  info "Replacing existing installation at ${DEST_DIR}..."
   rm -rf "$DEST_DIR"
 fi
+mkdir -p "$DEST_DIR"
 
-cp -r "$SRC_DIR" "$DEST_DIR"
-success "Installed '${INTEGRATION_NAME}' to '${DEST_DIR}'."
+for file in "${RUNTIME_FILES[@]}"; do
+  cp "${SRC_DIR}/${file}" "${DEST_DIR}/${file}"
+done
 
-# ── Cleanup ───────────────────────────────────────────────────────────────────
-rm -rf "$TMP_DIR"
+# Brand assets are optional at runtime; copy supported images when present but
+# never copy repository metadata such as .DS_Store or docs.
+if [[ -d "${SRC_DIR}/brand" ]]; then
+  mkdir -p "${DEST_DIR}/brand"
+  for asset in icon.png logo.png icon@2x.png logo@2x.png; do
+    if [[ -f "${SRC_DIR}/brand/${asset}" ]]; then
+      cp "${SRC_DIR}/brand/${asset}" "${DEST_DIR}/brand/${asset}"
+    fi
+  done
+fi
 
-# ── Done ──────────────────────────────────────────────────────────────────────
-echo ""
-echo -e "${GREEN}✔ Installation complete!${NC}"
-echo ""
-echo "  Next steps:"
-echo "  1. Restart Home Assistant."
-echo "  2. Go to Settings → Devices & Services → Add Integration."
-echo "  3. Search for 'Zemote' and follow the setup flow."
-echo ""
-echo "  Repository: ${REPO_URL}"
+ok "Installed Zemote to ${DEST_DIR}."
+printf '\nRestart Home Assistant, then add Zemote from Settings -> Devices & services.\n'

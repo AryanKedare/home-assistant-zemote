@@ -1,11 +1,13 @@
 {
   "domain": "zemote",
   "name": "Zemote",
-  "version": "1.6.4",
+  "version": "1.7.0",
   "documentation": "https://github.com/AryanKedare/home-assistant-zemote",
+  "issue_tracker": "https://github.com/AryanKedare/home-assistant-zemote/issues",
   "requirements": ["boto3>=1.26.0", "paho-mqtt>=2.0.0", "certifi>=2023.0.0"],
   "dependencies": ["logbook"],
   "codeowners": ["@AryanKedare"],
+  "integration_type": "hub",
   "iot_class": "cloud_push",
   "config_flow": true
 }
