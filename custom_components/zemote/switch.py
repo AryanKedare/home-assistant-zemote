@@ -7,9 +7,11 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 
 from .const import DOMAIN, SIGNAL_STATE_UPDATED
 from .ir import build_ir_code
@@ -17,6 +19,16 @@ from .remote import fetch_remote_profile, find_power_command
 from .shadow import fetch_reported_shadow
 
 _LOGGER = logging.getLogger(__name__)
+
+VACATION_RESPONSE_TIMEOUT_SECS = 30
+_UAT_TERMINAL_ERRORS = {
+    "002": "access denied",
+    "013": "device ID not matched",
+    "015": "timeout",
+    "024": "invalid command",
+    "205": "lock is offline",
+    "206": "vacation mode blocks operation",
+}
 
 
 def _vacation_from_set(value: Any) -> bool | None:
@@ -123,8 +135,7 @@ class ZemoteSwitch(SwitchEntity):
         except ValueError as err:
             _LOGGER.error("Zemote IR %s: invalid power frame: %s", self._serial, err)
             return False
-        self._hub.publish(self._serial, {"code": code})
-        return True
+        return self._hub.publish(self._serial, {"code": code})
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         if self._is_sur:
@@ -158,7 +169,11 @@ class ZemoteSwitch(SwitchEntity):
 
 
 class ZemoteLockVacationSwitch(SwitchEntity):
-    """Vacation mode for a Zemote smart lock."""
+    """Vacation mode for a Zemote smart lock.
+
+    State is changed only after a SET response confirms the lock accepted the
+    setting. UAT failures leave the previous confirmed state intact.
+    """
 
     _attr_has_entity_name = True
     _attr_name = "Vacation Mode"
@@ -169,24 +184,47 @@ class ZemoteLockVacationSwitch(SwitchEntity):
         self._serial = device["serialNumber"]
         self._device_id = device.get("deviceId") or ""
         self._identity_id = hub.entry.data.get("identity_id", "")
-        self._optimistic: bool | None = None
+        self._confirmed: bool | None = None
+        self._pending_target: bool | None = None
+        self._pending_cancel = None
         self._attr_unique_id = f"zemote_{device['applianceId']}_vacation_mode"
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, self._serial)})
 
     @property
     def is_on(self) -> bool:
-        value = _vacation_from_set(self._hub.device_states.get(self._serial, {}).get("SET"))
-        return value if value is not None else bool(self._optimistic)
+        value = _vacation_from_set(
+            self._hub.device_states.get(self._serial, {}).get("SET")
+        )
+        if value is not None:
+            return value
+        return bool(self._confirmed)
 
     async def _set_vacation(self, enabled: bool) -> None:
         if not self._device_id:
-            _LOGGER.error("Zemote lock %s: no registered device ID for vacation mode", self._serial)
-            return
+            raise HomeAssistantError(
+                "Vacation mode unavailable: no registered Zemote device ID was found."
+            )
+        if self._pending_target is not None:
+            raise HomeAssistantError(
+                "Vacation mode update already in progress; wait for the lock response."
+            )
+
         value = "1" if enabled else "0"
         uat = f"{self._device_id}<7,0,2,000>[{value}]"
-        self._hub.publish(self._serial, {"UAT": uat})
-        self._optimistic = enabled
-        self.async_write_ha_state()
+
+        self._pending_target = enabled
+        self._schedule_pending_timeout()
+        if not self._hub.publish(self._serial, {"UAT": uat}):
+            self._clear_pending()
+            raise HomeAssistantError(
+                "Vacation mode could not be sent because the Zemote MQTT connection is unavailable."
+            )
+
+        _LOGGER.info(
+            "Zemote lock %s: requested vacation mode %s; waiting for SET confirmation",
+            self._serial,
+            "ON" if enabled else "OFF",
+        )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._set_vacation(True)
@@ -208,15 +246,87 @@ class ZemoteLockVacationSwitch(SwitchEntity):
             )
             parsed = _vacation_from_set(reported.get("SET"))
             if parsed is not None:
-                self._optimistic = parsed
+                self._confirmed = parsed
                 self.async_write_ha_state()
         except Exception as err:
-            _LOGGER.warning("Zemote lock %s: vacation shadow read failed: %s", self._serial, err)
+            _LOGGER.warning(
+                "Zemote lock %s: vacation shadow read failed: %s",
+                self._serial,
+                err,
+            )
 
     @callback
     def _handle_update(self, reported: dict) -> None:
+        changed = False
+
+        if "UAT" in reported and self._pending_target is not None:
+            uat = str(reported["UAT"]).strip()
+            if uat in _UAT_TERMINAL_ERRORS:
+                _LOGGER.warning(
+                    "Zemote lock %s: vacation update rejected UAT=%s (%s)",
+                    self._serial,
+                    uat,
+                    _UAT_TERMINAL_ERRORS[uat],
+                )
+                self._clear_pending()
+                changed = True
+            elif uat == "008":
+                # Android treats 008 as an intermediate/busy state and waits
+                # for the next step rather than declaring success.
+                _LOGGER.debug(
+                    "Zemote lock %s: vacation update UAT=008; still waiting for SET",
+                    self._serial,
+                )
+
         if "SET" in reported:
             parsed = _vacation_from_set(reported["SET"])
             if parsed is not None:
-                self._optimistic = parsed
+                self._confirmed = parsed
+                if self._pending_target is not None:
+                    requested = self._pending_target
+                    self._clear_pending()
+                    if parsed != requested:
+                        _LOGGER.warning(
+                            "Zemote lock %s: vacation SET confirmed %s but requested %s",
+                            self._serial,
+                            parsed,
+                            requested,
+                        )
+                changed = True
+
+        if changed:
             self.async_write_ha_state()
+
+    def _schedule_pending_timeout(self) -> None:
+        self._cancel_pending_timeout()
+        self._pending_cancel = async_call_later(
+            self.hass,
+            VACATION_RESPONSE_TIMEOUT_SECS,
+            self._pending_timed_out,
+        )
+
+    @callback
+    def _pending_timed_out(self, _now: Any) -> None:
+        self._pending_cancel = None
+        if self._pending_target is None:
+            return
+        requested = self._pending_target
+        self._pending_target = None
+        _LOGGER.warning(
+            "Zemote lock %s: vacation mode %s request timed out without SET confirmation",
+            self._serial,
+            "ON" if requested else "OFF",
+        )
+        self.async_write_ha_state()
+
+    def _cancel_pending_timeout(self) -> None:
+        if self._pending_cancel is not None:
+            self._pending_cancel()
+            self._pending_cancel = None
+
+    def _clear_pending(self) -> None:
+        self._cancel_pending_timeout()
+        self._pending_target = None
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._clear_pending()
