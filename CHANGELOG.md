@@ -2,6 +2,18 @@
 
 All notable changes to the Zemote Home Assistant integration are documented here.
 
+## Unreleased
+
+- Matched Android fan speed values, dimmer levels, curtain direction/duration
+  commands, wired IR output prefixes and separate RGB channel groups.
+- Corrected the lock vacation-setting flag independently of speaker volume.
+- Prevented cached/old lock responses from completing a pending unlock request.
+- Retried unavailable AC profiles without requiring an integration reload.
+- Hardened MQTT startup, cancellation, reload, shutdown and failed publishes.
+- Applied shadow state on Home Assistant's loop with per-field version ordering.
+- Paginated account discovery and removed unused legacy IR cache requests and
+  host clock mutation during login.
+
 ## 1.7.0 - 2026-08-21
 
 ### Added

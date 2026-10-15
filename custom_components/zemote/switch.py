@@ -14,8 +14,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
 from .const import DOMAIN, SIGNAL_STATE_UPDATED
-from .ir import build_ir_code
+from .ir import build_ir_code, ir_channel_prefix
 from .remote import fetch_remote_profile, find_power_command
+from .protocol import resolve_channel_key
 from .shadow import fetch_reported_shadow
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,8 +38,9 @@ def _vacation_from_set(value: Any) -> bool | None:
     if not text:
         return None
     if text.startswith("U"):
-        bits = [char for char in text[1:] if char in "01"]
-        return bool(int(bits[-1])) if bits else None
+        # Native SET is U + passage + vacation + volume. The volume can also
+        # be 0 or 1, so taking the final binary digit reads the wrong setting.
+        return text[2] == "1" if len(text) >= 3 and text[2] in "01" else None
     digits = [char for char in text if char.isdigit()]
     if len(digits) >= 2 and digits[1] in "01":
         return bool(int(digits[1]))
@@ -75,6 +77,10 @@ class ZemoteSwitch(SwitchEntity):
         self._sur_brand = device.get("surBrand", "") or ""
         self._sur_codeset = device.get("surCodeset", "") or ""
         self._is_sur = bool(self._sur_brand and self._sur_codeset)
+        if not self._is_sur:
+            self._channel = resolve_channel_key(
+                self._channel, device.get("applianceId")
+            ) or self._channel
         self._optimistic_on = False
         self._profile: dict[str, Any] | None = None
 
@@ -130,7 +136,7 @@ class ZemoteSwitch(SwitchEntity):
             )
             return False
         try:
-            code = build_ir_code(command)
+            code = build_ir_code(command, ir_channel_prefix(self._device))
         except ValueError as err:
             _LOGGER.error("Zemote IR %s: invalid power frame: %s", self._serial, err)
             return False
@@ -142,7 +148,10 @@ class ZemoteSwitch(SwitchEntity):
                 self._optimistic_on = True
                 self.async_write_ha_state()
         else:
-            self._hub.set_channel(self._serial, self._channel, 1)
+            if not self._hub.set_channel(self._serial, self._channel, 1):
+                raise HomeAssistantError(
+                    "Switch command could not be sent because the Zemote MQTT connection is unavailable."
+                )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         if self._is_sur:
@@ -150,7 +159,10 @@ class ZemoteSwitch(SwitchEntity):
                 self._optimistic_on = False
                 self.async_write_ha_state()
         else:
-            self._hub.set_channel(self._serial, self._channel, 0)
+            if not self._hub.set_channel(self._serial, self._channel, 0):
+                raise HomeAssistantError(
+                    "Switch command could not be sent because the Zemote MQTT connection is unavailable."
+                )
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(

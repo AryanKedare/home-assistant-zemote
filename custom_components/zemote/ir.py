@@ -64,6 +64,27 @@ def display_fan(value: Any) -> str | None:
     return fan[4:] if fan.startswith("FAN ") else fan
 
 
+def ir_channel_prefix(device: dict[str, Any]) -> str | None:
+    """Resolve the wired IR output like ModuleType and getChannelNumber.
+
+    Master.moduleType encodes WRxx. Legacy WSM/WRM serials are the app's
+    fallback when that metadata is absent. Wireless modules need no prefix.
+    """
+    module_type = str(device.get("moduleType") or "")
+    wired = re.search(r"WR([0-9]{2})", module_type)
+    serial = str(device.get("serialNumber") or "").lower()
+    has_wired = int(wired[1]) > 0 if wired else (
+        "wsm" in serial or ("wrm" in serial and len(serial) > 5 and serial[5] in "123456789")
+    )
+    if not has_wired:
+        return None
+    appliance_id = str(device.get("applianceId") or "")
+    channel = appliance_id[5:7] if len(appliance_id) in (7, 10) else ""
+    if not re.fullmatch(r"[0-9]{2}", channel):
+        raise ValueError("Wired IR output cannot be determined; reload the Zemote integration")
+    return str(int(channel))
+
+
 def build_ir_code(command: dict[str, Any], channel_prefix: str | None = None) -> str:
     """Build the Android-style IR code frame."""
     raw_data = str(command.get("rawData", "")).strip()

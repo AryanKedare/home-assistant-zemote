@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+from math import floor, isfinite
+from time import time
 from typing import Any
 
 from homeassistant.components.lock import LockEntity, LockEntityFeature
@@ -114,6 +116,7 @@ class ZemoteLock(LockEntity):
 
         self._unlock_pending: bool = False
         self._unlock_pending_cancel = None
+        self._unlock_request_started_at: int | None = None
         self._last_nlk_shadow_timestamp: float | None = None
 
     @property
@@ -158,6 +161,9 @@ class ZemoteLock(LockEntity):
 
         await self._enforce_home_network()
 
+        # AWS field timestamps use whole seconds; accepting the same second is
+        # necessary for a fast response, while older cached results stay out.
+        self._unlock_request_started_at = floor(time())
         self._unlock_pending = True
         self._schedule_unlock_timeout()
         _LOGGER.info("Zemote lock %s: publishing NLK=%s", self._serial, self._device_id)
@@ -304,17 +310,15 @@ class ZemoteLock(LockEntity):
         )
         return field_timestamp, context.get("timestamp"), str(context.get("topic") or "")
 
-    def _is_fresh_physical_unlock(self, reported: dict, nlk: str) -> bool:
-        """Return True only for a live unsolicited hardware unlock report."""
-        # `ok` is deliberately excluded here because the Android app also uses
-        # NLK=ok when clearing shadow command residue. 203 is the unambiguous
-        # firmware unlock result and was the value that historically drove the
-        # HA/HomeKit state transition for fingerprint/PIN/manual unlocks.
-        if nlk != "203":
-            return False
-
+    def _is_fresh_nlk_response(self, reported: dict) -> bool:
+        """Exclude snapshots, persisted fields and already-seen NLK results."""
         field_timestamp, message_timestamp, topic = self._shadow_nlk_context(reported)
         if not topic.endswith("/update/accepted"):
+            return False
+        try:
+            if not isfinite(float(field_timestamp)) or not isfinite(float(message_timestamp)):
+                return False
+        except (TypeError, ValueError):
             return False
 
         return shadow_field_is_fresh(
@@ -324,11 +328,27 @@ class ZemoteLock(LockEntity):
             max_age_seconds=PHYSICAL_NLK_FRESHNESS_SECS,
         )
 
+    def _is_fresh_physical_unlock(self, reported: dict, nlk: str) -> bool:
+        """Return True only for a live unsolicited hardware unlock report."""
+        # `ok` is deliberately excluded here because Android also writes it
+        # when clearing shadow command residue. Physical events require 203.
+        return nlk == "203" and self._is_fresh_nlk_response(reported)
+
+    def _is_fresh_pending_unlock_response(self, reported: dict, nlk: str) -> bool:
+        if nlk not in _NLK_CODES or self._unlock_request_started_at is None:
+            return False
+        if not self._is_fresh_nlk_response(reported):
+            return False
+        field_timestamp, _, _ = self._shadow_nlk_context(reported)
+        return float(field_timestamp) >= self._unlock_request_started_at
+
     def _remember_nlk_timestamp(self, reported: dict) -> None:
         field_timestamp, _, _ = self._shadow_nlk_context(reported)
         try:
             timestamp = float(field_timestamp)
         except (TypeError, ValueError):
+            return
+        if not isfinite(timestamp):
             return
         if (
             self._last_nlk_shadow_timestamp is None
@@ -380,9 +400,14 @@ class ZemoteLock(LockEntity):
                 not self._unlock_pending
                 and self._is_fresh_physical_unlock(reported, nlk)
             )
-            self._remember_nlk_timestamp(reported)
+            pending_response = (
+                self._unlock_pending
+                and self._is_fresh_pending_unlock_response(reported, nlk)
+            )
+            if nlk in _NLK_CODES:
+                self._remember_nlk_timestamp(reported)
 
-            if not self._unlock_pending and not physical_unlock:
+            if not pending_response and not physical_unlock:
                 _LOGGER.debug(
                     "Zemote lock %s: ignoring unsolicited/stale NLK=%s (%s)",
                     self._serial,
@@ -390,7 +415,7 @@ class ZemoteLock(LockEntity):
                     desc,
                 )
             else:
-                if self._unlock_pending:
+                if pending_response:
                     self._clear_unlock_pending()
                     source = "requested"
                 else:
@@ -405,6 +430,9 @@ class ZemoteLock(LockEntity):
                 )
 
                 if nlk in ("ok", "203"):
+                    # Preserve firmware compatibility for requested `ok`.
+                    # Fresh Android cleanup `ok` has no operation ID and is
+                    # still indistinguishable from an acknowledgement.
                     if physical_unlock:
                         self._attr_changed_by = None
                         self._last_unlock_method = "PHYSICAL"
@@ -439,6 +467,7 @@ class ZemoteLock(LockEntity):
     @callback
     def _unlock_timed_out(self, _now: Any) -> None:
         self._unlock_pending_cancel = None
+        self._unlock_request_started_at = None
         if not self._unlock_pending:
             return
         self._unlock_pending = False
@@ -458,6 +487,7 @@ class ZemoteLock(LockEntity):
     def _clear_unlock_pending(self) -> None:
         self._cancel_unlock_timeout()
         self._unlock_pending = False
+        self._unlock_request_started_at = None
 
     @callback
     def _schedule_relock(self) -> None:

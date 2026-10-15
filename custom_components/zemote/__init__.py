@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -14,7 +15,8 @@ import certifi
 import paho.mqtt.client as mqtt
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
@@ -22,16 +24,11 @@ from homeassistant.helpers.storage import Store
 from .const import (
     DOMAIN,
     AWS_REGION_COGNITO,
-    AWS_REGION_DYNAMO,
     AWS_IOT_ENDPOINT,
     IDENTITY_POOL_ID,
     IOT_POLICY_NAME,
     PLATFORMS,
     SIGNAL_STATE_UPDATED,
-    IR_REMOTE_TABLES,
-    IR_POWER_ON_FUNCTIONS,
-    IR_POWER_OFF_FUNCTIONS,
-    IR_POWER_TOGGLE_FUNCTIONS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,13 +43,14 @@ except ImportError:
     _PAHO_V2 = False
 
 
-async def _load_or_create_cert(hass: HomeAssistant, creds: dict, region: str) -> dict:
+async def _load_or_create_cert(hass: HomeAssistant, identity_id: str, region: str) -> dict:
     store = Store(hass, CERT_STORAGE_VERSION, CERT_STORAGE_KEY)
     cert_data = await store.async_load()
     if cert_data:
         _LOGGER.debug("Zemote: loaded existing X.509 cert from storage")
         return cert_data
     _LOGGER.info("Zemote: creating new X.509 certificate via AWS IoT...")
+    creds = await hass.async_add_executor_job(_fetch_cognito_credentials, identity_id, region)
     cert_data = await hass.async_add_executor_job(_create_cert, creds, region)
     await store.async_save(cert_data)
     _LOGGER.info("Zemote: certificate created and stored (id: %s...)", cert_data["certificateId"][:16])
@@ -121,29 +119,47 @@ async def _async_refresh_entry_data(hass: HomeAssistant, entry: ConfigEntry) -> 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await _async_refresh_entry_data(hass, entry)
 
-    identity_id = entry.data.get("identity_id", "")
-    creds = await hass.async_add_executor_job(
-        _fetch_cognito_credentials, identity_id, AWS_REGION_COGNITO
-    )
-    cert_data = await _load_or_create_cert(hass, creds, AWS_REGION_COGNITO)
-
-    hub = ZemoteHub(hass, entry, cert_data, creds)
+    hub = None
+    setup_future = None
     try:
-        await hass.async_add_executor_job(hub.setup)
-    except Exception as err:
+        cert_data = await _load_or_create_cert(
+            hass, entry.data.get("identity_id", ""), AWS_REGION_COGNITO
+        )
+        hub = ZemoteHub(hass, entry, cert_data)
+        setup_future = asyncio.ensure_future(hass.async_add_executor_job(hub.setup))
+        await asyncio.shield(setup_future)
+        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except (Exception, asyncio.CancelledError) as err:
+        # Executor work continues after task cancellation. Wait for it before
+        # disconnecting, otherwise it could create a new client after cleanup.
+        if setup_future is not None:
+            try:
+                await asyncio.shield(setup_future)
+            except Exception:
+                pass
+        if hub is not None:
+            await hass.async_add_executor_job(hub.disconnect)
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        if isinstance(err, asyncio.CancelledError):
+            raise
         raise ConfigEntryNotReady(f"Zemote setup failed: {err}") from err
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    async def _async_stop(_event) -> None:
+        await hass.async_add_executor_job(hub.disconnect)
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop)
+    )
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    hub: ZemoteHub = hass.data[DOMAIN][entry.entry_id]
-    hub.disconnect()
+    # A failed platform unload must leave the existing connection operational.
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        hub = hass.data[DOMAIN].pop(entry.entry_id)
+        await hass.async_add_executor_job(hub.disconnect)
     return ok
 
 
@@ -162,30 +178,29 @@ class ZemoteHub:
         hass: HomeAssistant,
         entry: ConfigEntry,
         cert_data: dict,
-        creds: dict | None = None,
     ) -> None:
         self.hass = hass
         self.entry = entry
         self._cert_data = cert_data
-        self._creds: dict = creds or {}
         self._mqtt = None
         self._disconnecting = False
         self.devices: list[dict] = entry.data.get("devices", [])
         self.device_states: dict[str, dict] = {}
+        self._shadow_versions: dict[str, dict[str, int]] = {}
 
     def setup(self) -> None:
         self._connect_mqtt()
-        self._ping_all()
 
     def disconnect(self) -> None:
         self._disconnecting = True
-        if self._mqtt:
+        client, self._mqtt = self._mqtt, None
+        if client is not None:
             try:
-                self._mqtt.disconnect()
-                self._mqtt.loop_stop()
-            except Exception:
-                pass
-            self._mqtt = None
+                client.disconnect()
+            except Exception as err:
+                _LOGGER.debug("Zemote MQTT disconnect error: %s", err)
+            finally:
+                client.loop_stop()
 
     def _connect_mqtt(self) -> None:
         cert_pem = self._cert_data["certificatePem"]
@@ -223,6 +238,8 @@ class ZemoteHub:
             client.on_disconnect = self._on_disconnect
             client.on_message = self._on_shadow_message
 
+            self._mqtt = client
+            self._disconnecting = False
             client.connect(AWS_IOT_ENDPOINT, port=8883, keepalive=300)
             client.loop_start()
 
@@ -231,15 +248,15 @@ class ZemoteHub:
                     break
                 time.sleep(0.1)
             else:
-                client.loop_stop()
                 raise TimeoutError("Zemote: MQTT TLS connection timed out after 10s")
 
-            self._mqtt = client
-            self._disconnecting = False
             _LOGGER.info(
                 "Zemote: connected to AWS IoT (%s) via X.509/TLS port 8883",
                 AWS_IOT_ENDPOINT,
             )
+        except Exception:
+            self.disconnect()
+            raise
         finally:
             os.unlink(cert_file.name)
             os.unlink(key_file.name)
@@ -253,6 +270,8 @@ class ZemoteHub:
             return -1
 
     def _on_connect(self, client, userdata, flags, rc_or_reason, properties=None) -> None:
+        if self._disconnecting or self._mqtt is not client:
+            return
         rc = self._reason_code_value(rc_or_reason)
         if rc != 0:
             _LOGGER.error("Zemote MQTT connect failed rc=%s", rc_or_reason)
@@ -287,7 +306,11 @@ class ZemoteHub:
     def _publish_with_client(self, client, serial: str, payload: dict) -> bool:
         topic = f"$aws/things/{serial}/shadow/update"
         msg = json.dumps({"state": {"desired": payload}})
-        info = client.publish(topic, msg, qos=0)
+        try:
+            info = client.publish(topic, msg, qos=0)
+        except (OSError, RuntimeError, ValueError) as err:
+            _LOGGER.warning("Zemote: MQTT publish failed serial=%s: %s", serial, err)
+            return False
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             _LOGGER.warning(
                 "Zemote: MQTT publish failed rc=%s serial=%s",
@@ -321,62 +344,86 @@ class ZemoteHub:
             )
 
     def _on_shadow_message(self, client, userdata, message) -> None:
+        """Decode on Paho's thread; mutate shared state only on HA's loop."""
+        if self._disconnecting or self._mqtt is not client:
+            return
         try:
             parts = message.topic.split("/")
-            serial = parts[2] if len(parts) > 2 else "unknown"
+            if (
+                len(parts) != 6
+                or parts[:2] != ["$aws", "things"]
+                or parts[3] != "shadow"
+                or parts[4] not in ("update", "get")
+                or parts[5] != "accepted"
+                or parts[2] not in {d["serialNumber"] for d in self.devices}
+            ):
+                return
             outer = json.loads(message.payload.decode("utf-8"))
+            if not isinstance(outer, dict):
+                return
             state = outer.get("state", {})
             if isinstance(state, str):
                 state = json.loads(state)
-
+            if not isinstance(state, dict):
+                return
             reported = state.get("reported", {})
             if isinstance(reported, str):
                 reported = json.loads(reported)
-
-            if not reported:
-                _LOGGER.debug("Zemote: skipping no-reported message on %s", serial)
+            if not isinstance(reported, dict) or not reported:
                 return
-
-            _LOGGER.debug("Zemote shadow %s -> %s", serial, reported)
-            self.device_states[serial] = {
-                **self.device_states.get(serial, {}),
-                **reported,
-            }
-
-            # Keep AWS shadow metadata out of device_states, but forward it to
-            # entity listeners. A fresh per-field timestamp lets the lock
-            # distinguish a real physical unlock report from an old NLK value
-            # replayed inside a later get/update response.
-            metadata = outer.get("metadata", {})
-            if isinstance(metadata, str):
-                try:
-                    metadata = json.loads(metadata)
-                except json.JSONDecodeError:
-                    metadata = {}
-            reported_metadata = (
-                metadata.get("reported", {}) if isinstance(metadata, dict) else {}
-            )
-            field_timestamps: dict[str, Any] = {}
-            if isinstance(reported_metadata, dict):
-                for key, value in reported_metadata.items():
-                    if isinstance(value, dict) and "timestamp" in value:
-                        field_timestamps[key] = value.get("timestamp")
-
-            dispatch_reported = dict(reported)
-            dispatch_reported["__zemote_shadow_context__"] = {
-                "topic": message.topic,
-                "timestamp": outer.get("timestamp"),
-                "version": outer.get("version"),
-                "field_timestamps": field_timestamps,
-            }
             self.hass.loop.call_soon_threadsafe(
-                async_dispatcher_send,
-                self.hass,
-                f"{SIGNAL_STATE_UPDATED}_{serial}",
-                dispatch_reported,
+                self._async_process_shadow, client, parts[2], message.topic, outer, reported
             )
-        except Exception as err:
-            _LOGGER.error("Zemote shadow parse error [%s]: %s", message.topic, err)
+        except (ValueError, UnicodeError, TypeError) as err:
+            _LOGGER.warning("Zemote shadow parse error [%s]: %s", message.topic, err)
+
+    @callback
+    def _async_process_shadow(self, client, serial, topic, outer, reported) -> None:
+        if self._disconnecting or self._mqtt is not client:
+            return
+        version = outer.get("version")
+        if isinstance(version, int) and not isinstance(version, bool):
+            # Update/accepted may contain only the fields in that update.
+            # A later F1 report must not discard an earlier L1 report, nor
+            # prevent a same-version full GET from filling unknown fields.
+            versions = self._shadow_versions.setdefault(serial, {})
+            reported = {
+                key: value for key, value in reported.items()
+                if version > versions.get(key, -1)
+            }
+            if not reported:
+                return
+            versions.update({key: version for key in reported})
+
+        current = self.device_states.setdefault(serial, {})
+        for key, value in reported.items():
+            if value is None:
+                current.pop(key, None)
+            else:
+                current[key] = value
+
+        metadata = outer.get("metadata", {})
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except ValueError:
+                metadata = {}
+        reported_metadata = metadata.get("reported", {}) if isinstance(metadata, dict) else {}
+        field_timestamps = {
+            key: value["timestamp"]
+            for key, value in reported_metadata.items()
+            if isinstance(value, dict) and "timestamp" in value
+        } if isinstance(reported_metadata, dict) else {}
+        dispatch_reported = dict(reported)
+        dispatch_reported["__zemote_shadow_context__"] = {
+            "topic": topic,
+            "timestamp": outer.get("timestamp"),
+            "version": version,
+            "field_timestamps": field_timestamps,
+        }
+        async_dispatcher_send(
+            self.hass, f"{SIGNAL_STATE_UPDATED}_{serial}", dispatch_reported
+        )
 
     def publish(self, serial: str, payload: dict, _bypass_check: bool = False) -> bool:
         """Publish a desired shadow update and report whether it was queued."""
@@ -386,56 +433,7 @@ class ZemoteHub:
         return self._publish_with_client(self._mqtt, serial, payload)
 
     def set_channel(self, serial: str, channel_key: str, value: int | str) -> bool:
-        return self.publish(serial, {channel_key: value})
+        return self.publish(serial, {"PING": "ping", channel_key: value})
 
     def get_channel_state(self, serial: str, channel_key: str) -> Any:
         return self.device_states.get(serial, {}).get(channel_key)
-
-    async def async_send_ir_command(
-        self,
-        serial: str,
-        sur_type: str,
-        brand: str,
-        codeset: str,
-        want_on: bool,
-    ) -> bool:
-        """Fire an IR command for a SUR device via the shadow 'code' key."""
-        if want_on:
-            code = (
-                self._device_ir_code(serial, "surCodeOn")
-                or self._device_ir_code(serial, "surCode")
-            )
-        else:
-            code = (
-                self._device_ir_code(serial, "surCodeOff")
-                or self._device_ir_code(serial, "surCode")
-            )
-
-        if not code:
-            _LOGGER.error(
-                "Zemote IR: no IR code stored for serial=%s sur_type=%s want_on=%s. "
-                "Reload the integration to re-sync devices.",
-                serial,
-                sur_type,
-                want_on,
-            )
-            return False
-
-        if not self.publish(serial, {"code": code}):
-            return False
-        _LOGGER.info(
-            "Zemote IR: sent %s command to serial=%s type=%s code[0:40]=%s",
-            "ON" if want_on else "OFF",
-            serial,
-            sur_type,
-            code[:40],
-        )
-        return True
-
-    def _device_ir_code(self, serial: str, field: str) -> str | None:
-        """Return the stored IR code string for a given field from device config."""
-        for dev in self.devices:
-            if dev.get("serialNumber") == serial:
-                val = dev.get(field, "") or ""
-                return val if val else None
-        return None

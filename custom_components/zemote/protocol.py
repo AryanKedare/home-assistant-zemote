@@ -1,9 +1,101 @@
 """Pure Zemote protocol helpers shared by entity platforms."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 _DEFAULT_RGB = (127, 127, 127)
+FAN_SPEED_VALUES = (0, 1, 3, 4, 6, 7)
+DIMMER_VALUES = (0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16)
+_CHANNEL_KEY = re.compile(r"(?:[LFG][1-9]\d*|C\d+|MDL(?:[1-9]\d*)?)\Z", re.ASCII)
+
+
+def _native_integer(value: Any) -> int | None:
+    """Accept native integer states without truncating malformed values."""
+    if isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return int(text) if re.fullmatch(r"\d+", text, re.ASCII) else None
+
+
+def fan_percentage_to_native(percentage: int) -> int:
+    """Map HA's five speed bands to the Android fan command values."""
+    percentage = max(0, min(100, int(percentage)))
+    return FAN_SPEED_VALUES[(percentage * 5 + 99) // 100]
+
+
+def fan_native_to_percentage(value: Any) -> int | None:
+    """Decode the Android fan states, including status 8's speed-one alias."""
+    native = _native_integer(value)
+    if native == 8:
+        return 20
+    if native not in FAN_SPEED_VALUES:
+        return None
+    return FAN_SPEED_VALUES.index(native) * 20
+
+
+def dimmer_brightness_to_native(brightness: int) -> int:
+    """Map HA brightness to 15 native steps; native value 9 is unused."""
+    brightness = max(0, min(255, int(brightness)))
+    step = max(1, round(brightness * 15 / 255)) if brightness else 0
+    return DIMMER_VALUES[step]
+
+
+def dimmer_native_to_brightness(value: Any) -> int | None:
+    """Decode a native dimmer state without interpreting it as a percent."""
+    native = _native_integer(value)
+    if native not in DIMMER_VALUES:
+        return None
+    return DIMMER_VALUES.index(native) * 17
+
+
+def appliance_channel_key(appliance_id: Any) -> str | None:
+    """Reproduce GetIotKey's first-character/final-two-digit channel mapping."""
+    text = str(appliance_id or "").strip()
+    if len(text) < 2 or not re.fullmatch(r"\d{2}", text[-2:], re.ASCII):
+        return None
+    tail = int(text[-2:])
+    if any(kind in text for kind in ("ML", "RG", "RL")):
+        key = "MDL" if tail == 1 else f"MDL{tail - 1}"
+    elif "CM" in text:
+        key = f"C{tail - 1}"
+    else:
+        prefix = {"D": "L", "P": "G"}.get(text[0], text[0])
+        key = f"{prefix}{tail}"
+    return key if _CHANNEL_KEY.fullmatch(key) else None
+
+
+def resolve_channel_key(channel: Any, appliance_id: Any) -> str | None:
+    """Preserve a configured native key, deriving it from the ID only as fallback."""
+    key = str(channel or "").strip()
+    return key if _CHANNEL_KEY.fullmatch(key) else appliance_channel_key(appliance_id)
+
+
+def mdl_channel_key(channel: Any, appliance_id: Any) -> str:
+    """Resolve an RGB group without routing every RGB entity through primary MDL."""
+    key = resolve_channel_key(channel, appliance_id)
+    if key is not None and re.fullmatch(r"MDL(?:[1-9]\d*)?", key, re.ASCII):
+        return key
+    # Legacy SUR MOODLIGHT and rgbData entries stored the category, not a key.
+    if key is None and str(channel or "").upper() in {"", "RGB", "MOODLIGHT", "ML", "RG", "RL"}:
+        return "MDL"
+    raise ValueError("The mood light has no valid native MDL channel; refresh the Zemote configuration")
+
+
+def curtain_fields(channel: Any, command: str, duration: Any = None) -> dict[str, int | str]:
+    """Build one atomic Cn/Dn command, using the configured native duration."""
+    key = str(channel or "")
+    if not re.fullmatch(r"C\d+", key, re.ASCII):
+        raise ValueError("The curtain has no valid native Cn channel; refresh the Zemote configuration")
+    if command not in {"open", "close", "stop"}:
+        raise ValueError("Unsupported curtain command")
+    duration_key = f"D{key[1:]}"
+    if command == "stop":
+        return {key: 0, duration_key: "000"}
+    native_duration = _native_integer(duration)
+    if native_duration is None or not 1 <= native_duration <= 999:
+        raise ValueError("The curtain needs its configured Zemote duration (1–999); refresh the integration")
+    return {key: 1 if command == "open" else 2, duration_key: f"{native_duration:03d}"}
 
 
 def format_mdl(rgb: tuple[int, int, int]) -> str:

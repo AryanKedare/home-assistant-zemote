@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import logging
 import re
-import subprocess
 from typing import Any
 
 import boto3
-from boto3.dynamodb.conditions import Attr, Key
+from boto3.dynamodb.conditions import Key
 import voluptuous as vol
 
 from homeassistant import config_entries
@@ -28,10 +27,6 @@ from .const import (
     LIGHT_TYPE_PREFIXES,
     SUR_TYPE_MAP,
     MOODLIGHT_SERIAL_PREFIX,
-    IR_REMOTE_TABLES,
-    IR_POWER_ON_FUNCTIONS,
-    IR_POWER_OFF_FUNCTIONS,
-    IR_POWER_TOGGLE_FUNCTIONS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,25 +38,6 @@ STEP_USER_SCHEMA = vol.Schema({
 })
 
 _ANDROID_ID_RE = re.compile(r'^[0-9a-f]{16}$', re.IGNORECASE)
-
-
-def _sync_clock() -> None:
-    for cmd in (
-        ["ntpdate", "-u", "pool.ntp.org"],
-        ["chronyc", "makestep"],
-        ["timedatectl", "set-ntp", "true"],
-    ):
-        try:
-            result = subprocess.run(cmd, capture_output=True, timeout=10)
-            if result.returncode == 0:
-                _LOGGER.debug("Zemote: clock synced via %s", cmd[0])
-                return
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            continue
-    _LOGGER.warning(
-        "Zemote: could not sync system clock — AWS calls may fail if clock "
-        "skew exceeds 5 minutes."
-    )
 
 
 def _strip_module_prefix(name: str, hub_name: str) -> str:
@@ -85,84 +61,6 @@ def _pick_lock_device_id(module: dict) -> str | None:
     return None
 
 
-def _fetch_ir_codes(
-    dynamo,
-    sur_type: str,
-    brand: str,
-    codeset: str,
-) -> tuple[str | None, str | None]:
-    """Fetch ON and OFF IR code strings from the remote data DynamoDB table.
-
-    Returns (on_code, off_code). Either may be None if not found.
-    If only a toggle code exists, returns (toggle_code, toggle_code).
-    """
-    table_name = IR_REMOTE_TABLES.get(sur_type.upper())
-    if not table_name:
-        _LOGGER.debug("Zemote IR: no remote table for sur_type=%s", sur_type)
-        return None, None
-
-    try:
-        table = dynamo.Table(table_name)
-        # Try primary key query first
-        try:
-            resp  = table.query(
-                KeyConditionExpression=Key("brand").eq(brand) & Key("codeset").eq(codeset)
-            )
-            items = resp.get("Items", [])
-        except Exception:
-            items = []
-
-        if not items:
-            resp  = table.scan(
-                FilterExpression=Attr("brand").eq(brand) & Attr("codeset").eq(codeset)
-            )
-            items = resp.get("Items", [])
-
-        if not items:
-            _LOGGER.warning(
-                "Zemote IR: no data in %s for brand=%s codeset=%s",
-                table_name, brand, codeset,
-            )
-            return None, None
-
-        # Flatten codesetData across all items
-        codeset_data: list[dict] = []
-        for item in items:
-            cd = item.get("codesetData") or []
-            if isinstance(cd, list):
-                codeset_data.extend(cd)
-
-        def _find(keywords: list[str]) -> str | None:
-            for kw in keywords:
-                for entry in codeset_data:
-                    fn  = str(entry.get("function", "")).lower().strip()
-                    raw = str(entry.get("rawData",   "")).strip().rstrip(",")
-                    if kw in fn and raw:
-                        return raw
-            return None
-
-        on_code  = _find(IR_POWER_ON_FUNCTIONS)
-        off_code = _find(IR_POWER_OFF_FUNCTIONS)
-        toggle   = _find(IR_POWER_TOGGLE_FUNCTIONS)
-
-        # If no separate on/off found, use toggle for both
-        if not on_code:  on_code  = toggle
-        if not off_code: off_code = toggle
-
-        if not on_code and not off_code:
-            fns = [str(e.get("function", "")) for e in codeset_data]
-            _LOGGER.warning(
-                "Zemote IR: could not match power functions in %s brand=%s codeset=%s. "
-                "Available: %s", table_name, brand, codeset, fns,
-            )
-
-        return on_code, off_code
-
-    except Exception as err:
-        _LOGGER.warning("Zemote IR: error fetching from %s: %s", table_name, err)
-        return None, None
-
-
 class ZemoteConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle the Zemote config flow."""
 
@@ -175,7 +73,7 @@ class ZemoteConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             email    = user_input["email"].strip()
-            password = user_input["password"]
+            password = user_input["password"].strip()
 
             await self.async_set_unique_id(email.lower())
             self._abort_if_unique_id_configured()
@@ -215,8 +113,6 @@ class ZemoteConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 def _verify_login(email: str, password: str) -> bool:
-    _sync_clock()
-
     cognito     = boto3.client("cognito-identity", region_name=AWS_REGION_COGNITO)
     identity_id = cognito.get_id(IdentityPoolId=IDENTITY_POOL_ID)["IdentityId"]
     creds       = cognito.get_credentials_for_identity(IdentityId=identity_id)["Credentials"]
@@ -254,17 +150,17 @@ def _classify_lfm(sub_type: str, dimmable_status: str) -> tuple[str, bool]:
     return "switch", False
 
 
-def _scan_all(table, filter_expr) -> list[dict]:
-    items  = []
-    kwargs = {"FilterExpression": filter_expr}
+def _query_all(table, key_condition) -> list[dict]:
+    """DynamoDB query results are paginated even for a single account."""
+    items = []
+    kwargs = {"KeyConditionExpression": key_condition}
     while True:
-        resp = table.scan(**kwargs)
-        items.extend(resp.get("Items", []))
-        last = resp.get("LastEvaluatedKey")
+        response = table.query(**kwargs)
+        items.extend(response.get("Items", []))
+        last = response.get("LastEvaluatedKey")
         if not last:
-            break
+            return items
         kwargs["ExclusiveStartKey"] = last
-    return items
 
 
 def _fetch_account_data(email: str) -> dict:
@@ -280,18 +176,11 @@ def _fetch_account_data(email: str) -> dict:
     )
     dynamo = session.resource("dynamodb", region_name=AWS_REGION_DYNAMO)
 
-    master_resp      = dynamo.Table(TABLE_MASTER).query(
-        KeyConditionExpression=Key("email").eq(email)
-    )
-    masters          = master_resp.get("Items", [])
+    masters = _query_all(dynamo.Table(TABLE_MASTER), Key("email").eq(email))
     serial_to_master = {h["serialNumber"]: h for h in masters if "serialNumber" in h}
+    modules = _query_all(dynamo.Table(TABLE_MODULE_DATA), Key("email").eq(email))
 
-    module_resp = dynamo.Table(TABLE_MODULE_DATA).query(
-        KeyConditionExpression=Key("email").eq(email)
-    )
-    modules = module_resp.get("Items", [])
-
-    rooms = _scan_all(dynamo.Table(TABLE_ROOM), Attr("email").eq(email))
+    rooms = _query_all(dynamo.Table(TABLE_ROOM), Key("email").eq(email))
 
     appliance_room: dict[str, str] = {}
     room_list: list[dict] = []
@@ -374,6 +263,7 @@ def _fetch_account_data(email: str) -> dict:
                 "channelKey":  sub_type,
                 "dimmable":    False,
                 "platform":    "cover",
+                "curtainDuration": item.get("duration"),
                 "hubName":     hub_name,
                 "roomName":    room,
             })
@@ -405,29 +295,14 @@ def _fetch_account_data(email: str) -> dict:
                         "roomName":     room,
                         "surBrand":     brand,
                         "surCodeset":   codeset,
+                        "moduleType":   hub.get("moduleType"),
                         "surCodeOn":    None,
                         "surCodeOff":   None,
                     }
 
-                    # Fetch and store IR codes at config time so runtime
-                    # publish needs no DynamoDB call
-                    if platform != "moodlight" and brand and codeset:
-                        on_code, off_code = _fetch_ir_codes(
-                            dynamo, sur_type, brand, codeset
-                        )
-                        entry["surCodeOn"]  = on_code
-                        entry["surCodeOff"] = off_code
-                        if on_code:
-                            _LOGGER.info(
-                                "Zemote IR: stored codes for %s %s brand=%s codeset=%s on=%s off=%s",
-                                sur_type, sur_id, brand, codeset,
-                                bool(on_code), bool(off_code),
-                            )
-                        else:
-                            _LOGGER.warning(
-                                "Zemote IR: could not fetch IR codes for %s %s brand=%s codeset=%s",
-                                sur_type, sur_id, brand, codeset,
-                            )
+                    # Runtime IR entities load the complete native command profile.
+                    # Legacy raw on/off caches used a different table schema and
+                    # caused an unnecessary query/scan for every remote on reload.
 
                     if platform == "moodlight":
                         entry["channelKey"] = "MDL"

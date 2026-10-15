@@ -18,7 +18,7 @@ An unofficial, community-maintained Home Assistant integration for Zemote smart-
 | --- | --- |
 | `light` | On/off lights, dimming, RGB and MOODlight control |
 | `fan` | On/off and speed control |
-| `switch` | Relay modules and supported IR appliances such as TV, DTH, DVD/Blu-ray, Home Theatre and Projector |
+| `switch` | Relay modules and supported raw-code IR profiles for TV, DVD/Blu-ray, Home Theatre and Projector |
 | `cover` | Curtains/blinds with open, close and stop |
 | `climate` | AC power, target temperature, fan and swing control with `ACParams` feedback |
 | `lock` | Smart-lock unlock, live physical-unlock state, automatic relock state and vacation mode |
