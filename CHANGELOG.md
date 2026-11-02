@@ -4,6 +4,12 @@ All notable changes to the Zemote Home Assistant integration are documented here
 
 ## Unreleased
 
+- Limited AC targets to 16–30°C in one-degree steps, independently of incidental
+  profile values. Reject invalid targets before loading a profile or sending IR,
+  and ignore out-of-range target feedback.
+- Fixed AC climate entities failing to register when the initial profile update
+  wrote state before Home Assistant assigned an entity ID. Profile loading now
+  updates attributes only, with state written after registration.
 - Matched Android fan speed values, dimmer levels, curtain direction/duration
   commands, wired IR output prefixes and separate RGB channel groups.
 - Corrected the lock vacation-setting flag independently of speaker volume.

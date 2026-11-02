@@ -13,6 +13,7 @@ from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -55,6 +56,9 @@ class ZemoteACClimate(ClimateEntity):
     _attr_name = None
     _attr_should_poll = True
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_min_temp = 16.0
+    _attr_max_temp = 30.0
+    _attr_target_temperature_step = 1.0
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.COOL]
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
@@ -98,15 +102,16 @@ class ZemoteACClimate(ClimateEntity):
                 self._handle_update,
             )
         )
-        await self._load_profile()
+        await self._ensure_profile()
 
         if self._ac_params_key:
             existing = self._hub.device_states.get(self._serial, {}).get(self._ac_params_key)
             if existing is not None:
                 self._apply_ac_params(existing)
-                self.async_write_ha_state()
+        self.async_write_ha_state()
 
     async def _load_profile(self) -> None:
+        """Refresh attributes without writing state before entity registration."""
         try:
             profile = await self.hass.async_add_executor_job(
                 fetch_remote_profile,
@@ -116,11 +121,12 @@ class ZemoteACClimate(ClimateEntity):
                 self._device.get("surCodeset", ""),
             )
             self._commands = profile["commands"]
-            temps = ac_temperatures(self._commands)
+            temps = [
+                temp for temp in ac_temperatures(self._commands)
+                if self._attr_min_temp <= temp <= self._attr_max_temp
+            ]
             fans = ac_fan_modes(self._commands)
             if temps:
-                self._attr_min_temp = min(temps)
-                self._attr_max_temp = max(temps)
                 if self._attr_target_temperature not in temps:
                     self._attr_target_temperature = temps[0]
             if fans:
@@ -131,7 +137,6 @@ class ZemoteACClimate(ClimateEntity):
         except Exception as err:
             _LOGGER.error("Zemote AC %s: could not load remote profile: %s", self._serial, err)
             self._attr_available = False
-        self.async_write_ha_state()
 
     async def _ensure_profile(self) -> bool:
         """Retry a failed startup fetch when the user next controls the AC."""
@@ -184,9 +189,14 @@ class ZemoteACClimate(ClimateEntity):
         value = kwargs.get(ATTR_TEMPERATURE)
         if value is None:
             return
+        try:
+            temperature = float(value)
+        except (TypeError, ValueError) as err:
+            raise HomeAssistantError("AC temperature must be a whole number from 16 to 30°C") from err
+        if not self._attr_min_temp <= temperature <= self._attr_max_temp or not temperature.is_integer():
+            raise HomeAssistantError("AC temperature must be a whole number from 16 to 30°C")
         if not await self._ensure_profile():
             return
-        temperature = float(value)
         command = ac_lookup_temperature(
             self._commands,
             temperature,
