@@ -6,9 +6,32 @@ and frames them before publishing to the AWS IoT Thing Shadow.
 from __future__ import annotations
 
 import re
+from math import floor, isfinite
 from typing import Any
 
 _NULLISH = {"", "NA", "NULL", "NONE", "-"}
+
+
+def ac_target_temperature(value: Any, minimum: float = 16, maximum: float = 30) -> int:
+    """Quantize HA/HomeKit requests to native whole-degree AC targets.
+
+    HomeKit may send half degrees or fractional Celsius after Fahrenheit
+    conversion. Round first, then validate the target; never send fractions.
+    """
+    error = (
+        f"AC temperature must select a target from {minimum:g} to {maximum:g}°C "
+        f"(received {value!r})"
+    )
+    try:
+        temperature = float(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError(error) from err
+    if not isfinite(temperature):
+        raise ValueError(error)
+    target = floor(temperature + 0.5)
+    if not minimum <= target <= maximum:
+        raise ValueError(error)
+    return target
 
 
 def normalize_function(value: Any) -> str:

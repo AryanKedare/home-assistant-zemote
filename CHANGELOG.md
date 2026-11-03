@@ -4,6 +4,10 @@ All notable changes to the Zemote Home Assistant integration are documented here
 
 ## Unreleased
 
+- Added an AC Power switch with plain On/Off controls that follows the existing
+  climate entity and delegates to its power commands.
+- Rounded HomeKit half-degree/unit-converted temperature requests to supported
+  whole-degree targets before range validation, fixing rejected endpoint writes.
 - Limited AC targets to 16–30°C in one-degree steps, independently of incidental
   profile values. Reject invalid targets before loading a profile or sending IR,
   and ignore out-of-range target feedback.

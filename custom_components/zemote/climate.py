@@ -26,6 +26,7 @@ from .ir import (
     ac_lookup_swing,
     ac_lookup_temperature,
     ac_temperatures,
+    ac_target_temperature,
     build_ir_code,
     ir_channel_prefix,
 )
@@ -190,11 +191,9 @@ class ZemoteACClimate(ClimateEntity):
         if value is None:
             return
         try:
-            temperature = float(value)
-        except (TypeError, ValueError) as err:
-            raise HomeAssistantError("AC temperature must be a whole number from 16 to 30°C") from err
-        if not self._attr_min_temp <= temperature <= self._attr_max_temp or not temperature.is_integer():
-            raise HomeAssistantError("AC temperature must be a whole number from 16 to 30°C")
+            temperature = ac_target_temperature(value, self._attr_min_temp, self._attr_max_temp)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
         if not await self._ensure_profile():
             return
         command = ac_lookup_temperature(

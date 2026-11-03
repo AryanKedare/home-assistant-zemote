@@ -6,12 +6,14 @@ from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_STATE_CHANGED, STATE_OFF, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN, SIGNAL_STATE_UPDATED
 from .ir import build_ir_code, ir_channel_prefix
@@ -55,12 +57,85 @@ async def async_setup_entry(
     hub = hass.data[DOMAIN][entry.entry_id]
     switches: list[SwitchEntity] = []
     for device in hub.devices:
+        if (
+            str(device.get("channelKey", "")).strip().upper() == "AC"
+            and device.get("surBrand") and device.get("surCodeset")
+        ):
+            switches.append(ZemoteACPowerSwitch(hub, device))
+            continue
         if device.get("platform") == "switch":
             if str(device.get("channelKey", "")).upper().replace("_", " ") != "AC":
                 switches.append(ZemoteSwitch(hub, device))
         if device.get("platform") == "lock":
             switches.append(ZemoteLockVacationSwitch(hub, device))
     async_add_entities(switches, True)
+
+
+class ZemoteACPowerSwitch(SwitchEntity):
+    """On/off companion that delegates to the AC's existing climate entity."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Power"
+    _attr_icon = "mdi:power"
+    _attr_should_poll = False
+
+    def __init__(self, hub: Any, device: dict) -> None:
+        self._climate_unique_id = f"zemote_{device['applianceId']}_climate"
+        self._last_entity_id: str | None = None
+        self._attr_unique_id = f"zemote_{device['applianceId']}_power"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, device["applianceId"])})
+
+    def _climate_entity_id(self) -> str | None:
+        entity_id = er.async_get(self.hass).async_get_entity_id(
+            "climate", DOMAIN, self._climate_unique_id
+        )
+        if entity_id is not None:
+            self._last_entity_id = entity_id
+        return entity_id
+
+    def _climate_state(self):
+        entity_id = self._climate_entity_id()
+        return self.hass.states.get(entity_id) if entity_id else None
+
+    @property
+    def available(self) -> bool:
+        state = self._climate_state()
+        return state is not None and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+
+    @property
+    def is_on(self) -> bool | None:
+        state = self._climate_state()
+        if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return None
+        return state.state != STATE_OFF
+
+    async def _set_power(self, enabled: bool) -> None:
+        entity_id = self._climate_entity_id()
+        if entity_id is None or not self.available:
+            raise HomeAssistantError("AC controls are unavailable; wait for the Zemote climate entity to load")
+        await self.hass.services.async_call(
+            "climate", "turn_on" if enabled else "turn_off",
+            {"entity_id": entity_id}, blocking=True, context=self._context,
+        )
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_power(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_power(False)
+
+    async def async_added_to_hass(self) -> None:
+        # Resolve by unique ID at event time: platforms can register in either
+        # order, and users can rename the climate entity after setup.
+        self.async_on_remove(self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._handle_climate_state))
+
+    @callback
+    def _handle_climate_state(self, event: Any) -> None:
+        previous_id = self._last_entity_id
+        entity_id = self._climate_entity_id()
+        changed_id = event.data.get("entity_id")
+        if changed_id and changed_id in (entity_id, previous_id):
+            self.async_write_ha_state()
 
 
 class ZemoteSwitch(SwitchEntity):
