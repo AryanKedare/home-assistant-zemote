@@ -35,7 +35,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
 from .const import DOMAIN, EVENT_LOCK_ACCESS, SIGNAL_STATE_UPDATED
-from .protocol import shadow_field_is_fresh
+from .protocol import parse_lock_battery, shadow_field_is_fresh
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -128,6 +128,8 @@ class ZemoteLock(LockEntity):
         attrs: dict[str, Any] = {}
         if self._battery is not None:
             attrs["battery"] = self._battery
+        if self._battery_pct is not None:
+            attrs["battery_level"] = self._battery_pct
         if self._rssi is not None:
             attrs["rssi"] = self._rssi
         if self._firmware is not None:
@@ -361,24 +363,10 @@ class ZemoteLock(LockEntity):
         changed = False
 
         if "BAT" in reported:
-            try:
-                b = int(reported["BAT"])
-                if b == 205:
-                    self._battery = "offline"
-                    self._battery_pct = None
-                elif b <= 100:
-                    self._battery = f"{b}%"
-                    self._battery_pct = b
-                elif b <= 201:
-                    self._battery = f"{b - 100}% (unregistered)"
-                    self._battery_pct = b - 100
-                else:
-                    self._battery = str(b)
-                    self._battery_pct = None
-            except (ValueError, TypeError):
-                self._battery = str(reported["BAT"])
-                self._battery_pct = None
-            changed = True
+            percent, display = parse_lock_battery(reported["BAT"])
+            if percent is not None or display == "offline":
+                self._battery, self._battery_pct = display, percent
+                changed = True
 
         for key, attr in (
             ("RSSI", "_rssi"),
@@ -521,6 +509,9 @@ class ZemoteLock(LockEntity):
         self.async_on_remove(
             self.hass.bus.async_listen(EVENT_LOCK_ACCESS, self._handle_access_event)
         )
+        existing = self._hub.device_states.get(self._serial, {})
+        if "BAT" in existing:
+            self._handle_update({"BAT": existing["BAT"]})
 
     async def async_will_remove_from_hass(self) -> None:
         self._clear_unlock_pending()

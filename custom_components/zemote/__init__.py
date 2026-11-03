@@ -435,5 +435,17 @@ class ZemoteHub:
     def set_channel(self, serial: str, channel_key: str, value: int | str) -> bool:
         return self.publish(serial, {"PING": "ping", channel_key: value})
 
+    def request_shadow(self, serial: str) -> bool:
+        """Read a stored shadow through MQTT without writing desired commands."""
+        client = self._mqtt
+        if client is None or not client.is_connected():
+            return False
+        try:
+            info = client.publish(f"$aws/things/{serial}/shadow/get", "{}", qos=0)
+        except (OSError, RuntimeError, ValueError) as err:
+            _LOGGER.debug("Zemote: shadow GET failed for %s: %s", serial, err)
+            return False
+        return info.rc == mqtt.MQTT_ERR_SUCCESS
+
     def get_channel_state(self, serial: str, channel_key: str) -> Any:
         return self.device_states.get(serial, {}).get(channel_key)

@@ -10,6 +10,24 @@ DIMMER_VALUES = (0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16)
 _CHANNEL_KEY = re.compile(r"(?:[LFG][1-9]\d*|C\d+|MDL(?:[1-9]\d*)?)\Z", re.ASCII)
 
 
+def parse_lock_battery(raw: Any) -> tuple[int | None, str]:
+    """Decode BAT like the Android lock screen, excluding command responses."""
+    if isinstance(raw, bool):
+        return None, str(raw)
+    try:
+        value = int(str(raw).strip())
+    except (ValueError, TypeError):
+        return None, str(raw)
+    if value == 205:
+        return None, "offline"
+    if 0 <= value <= 100:
+        return value, f"{value}%"
+    if 101 <= value <= 201:
+        percent = 100 if value == 201 else value - 100
+        return percent, f"{percent}% (unregistered)"
+    return None, str(value)
+
+
 def _native_integer(value: Any) -> int | None:
     """Accept native integer states without truncating malformed values."""
     if isinstance(value, bool):

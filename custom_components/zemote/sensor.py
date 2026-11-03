@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import timedelta
 import logging
+from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -14,7 +15,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
@@ -23,6 +24,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpda
 from .const import DOMAIN, EVENT_LOCK_ACCESS, SIGNAL_STATE_UPDATED
 from .lock_access import fetch_lock_access_snapshot, unlock_record_key
 from .shadow import fetch_reported_shadow
+from .protocol import parse_lock_battery as _parse_bat
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,22 +35,8 @@ _FINGERPRINT_USER_LIMIT = 25
 # visible in the S3 lock log. Refresh immediately, then retry a few times while
 # keeping the normal one-minute poll as a fallback.
 _AUDIT_REFRESH_RETRY_DELAYS = (0, 3, 10, 30)
-
-
-def _parse_bat(raw: Any) -> tuple[int | None, str]:
-    try:
-        b = int(raw)
-    except (ValueError, TypeError):
-        return None, str(raw)
-    if b == 205:
-        return None, "offline"
-    if b <= 100:
-        pct = max(0, b)
-        return pct, f"{pct}%"
-    if b <= 201:
-        pct = max(0, min(100, b - 100))
-        return pct, f"{pct}% (unregistered)"
-    return None, str(b)
+_BATTERY_REFRESH_SECONDS = 15 * 60
+_BATTERY_RETRY_SECONDS = 60
 
 
 def _event_timestamp(event: dict[str, Any], time_zone: str) -> str | None:
@@ -80,18 +68,18 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     hub = hass.data[DOMAIN][entry.entry_id]
-    batteries: list[SensorEntity] = []
     access_entities: list[SensorEntity] = []
+    locks = [device for device in hub.devices if device.get("platform") == "lock"]
+    # Battery discovery must not wait for an unrelated audit/S3 request.
+    async_add_entities([ZemoteLockBattery(hub, device) for device in locks], True)
 
-    for device in hub.devices:
-        if device.get("platform") != "lock":
-            continue
-        batteries.append(ZemoteLockBattery(hub, device))
-
+    for device in locks:
         coordinator = ZemoteLockAccessCoordinator(hass, hub, device)
         # Establish the historical baseline before listening for live NLK=203
         # updates. This prevents old S3 rows from being replayed on HA startup.
-        await coordinator.async_config_entry_first_refresh()
+        # A failed audit fetch leaves these sensors unavailable and polling;
+        # it must not abort registration of the independent battery sensor.
+        await coordinator.async_refresh()
         coordinator.start_physical_unlock_listener()
         entry.async_on_unload(coordinator.stop_physical_unlock_listener)
         access_entities.extend(
@@ -101,7 +89,7 @@ async def async_setup_entry(
             )
         )
 
-    async_add_entities([*batteries, *access_entities], True)
+    async_add_entities(access_entities, True)
 
 
 class ZemoteLockAccessCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -313,24 +301,24 @@ class ZemoteLastUnlockSensor(CoordinatorEntity[ZemoteLockAccessCoordinator], Sen
 
     @property
     def available(self) -> bool:
-        return super().available and not self.coordinator.data.get("log_error")
+        return super().available and not (self.coordinator.data or {}).get("log_error")
 
     @property
     def native_value(self) -> str | None:
-        latest = self.coordinator.data.get("latest_unlock")
+        latest = (self.coordinator.data or {}).get("latest_unlock")
         return latest.get("actor") if latest else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        latest = self.coordinator.data.get("latest_unlock")
+        latest = (self.coordinator.data or {}).get("latest_unlock")
         attrs: dict[str, Any] = {}
         if latest:
             attrs.update(_event_attrs(latest, self.hass.config.time_zone))
         attrs["recent_unlocks"] = [
             _event_attrs(event, self.hass.config.time_zone)
-            for event in self.coordinator.data.get("unlocks", [])[:_RECENT_UNLOCK_LIMIT]
+            for event in (self.coordinator.data or {}).get("unlocks", [])[:_RECENT_UNLOCK_LIMIT]
         ]
-        if self.coordinator.data.get("log_error"):
+        if (self.coordinator.data or {}).get("log_error"):
             attrs["audit_log_error"] = self.coordinator.data["log_error"]
         return attrs
 
@@ -352,19 +340,19 @@ class ZemoteRegisteredFingerprintsSensor(
 
     @property
     def available(self) -> bool:
-        return super().available and not self.coordinator.data.get("users_error")
+        return super().available and not (self.coordinator.data or {}).get("users_error")
 
     @property
     def native_value(self) -> int:
         return sum(
             int(bool(user.get("fingerprint1"))) + int(bool(user.get("fingerprint2")))
-            for user in self.coordinator.data.get("users", [])
+            for user in (self.coordinator.data or {}).get("users", [])
         )
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         users = []
-        for user in self.coordinator.data.get("users", []):
+        for user in (self.coordinator.data or {}).get("users", []):
             if not (user.get("fingerprint1") or user.get("fingerprint2")):
                 continue
             users.append(
@@ -390,6 +378,7 @@ class ZemoteLockBattery(SensorEntity):
     _attr_device_class = SensorDeviceClass.BATTERY
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_should_poll = True
 
     def __init__(self, hub: Any, device: dict) -> None:
         self._hub = hub
@@ -399,10 +388,12 @@ class ZemoteLockBattery(SensorEntity):
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, self._serial)})
         self._pct: int | None = None
         self._display: str | None = None
+        self._next_refresh = 0.0
+        self._live_updates = 0
 
         existing = hub.device_states.get(self._serial, {})
         if "BAT" in existing:
-            self._pct, self._display = _parse_bat(existing["BAT"])
+            self._apply_battery(existing["BAT"])
 
     @property
     def native_value(self) -> int | None:
@@ -420,19 +411,56 @@ class ZemoteLockBattery(SensorEntity):
                 self._handle_update,
             )
         )
+        # A GET response can arrive during update-before-add, before this
+        # listener is attached. Seed again from the hub to close that race.
+        existing = self._hub.device_states.get(self._serial, {})
+        if "BAT" in existing:
+            self._apply_battery(existing["BAT"])
+
+    async def async_update(self) -> None:
+        """Refresh cached battery data; HA writes state after this returns."""
+        now = monotonic()
+        if now < self._next_refresh:
+            return
+        self._next_refresh = now + _BATTERY_RETRY_SECONDS
+        live_updates = self._live_updates
         try:
             reported = await self.hass.async_add_executor_job(
                 fetch_reported_shadow, self._identity_id, self._serial
             )
-            if "BAT" in reported:
-                self._pct, self._display = _parse_bat(reported["BAT"])
-                self.async_write_ha_state()
+            if live_updates != self._live_updates:
+                return  # A newer MQTT measurement arrived during the read.
+            if "BAT" in reported and self._apply_battery(reported["BAT"]):
+                self._next_refresh = now + _BATTERY_REFRESH_SECONDS
+                self._hub.device_states.setdefault(self._serial, {})["BAT"] = reported["BAT"]
+                # Share only battery telemetry with the lock entity. In
+                # particular, never dispatch persisted NLK from this snapshot.
+                async_dispatcher_send(
+                    self.hass, f"{SIGNAL_STATE_UPDATED}_{self._serial}",
+                    {"BAT": reported["BAT"]},
+                )
+                return
         except Exception as err:
-            _LOGGER.warning("Zemote lock %s: battery shadow read failed: %s", self._serial, err)
+            _LOGGER.debug("Zemote lock %s: battery shadow read failed: %s", self._serial, err)
+        # The certificate may allow MQTT GET even if the Cognito role cannot
+        # read via HTTPS. This only reads shadow/get; never publish BAT/PING,
+        # UAT or NLK desired values to a lock while refreshing telemetry.
+        self._hub.request_shadow(self._serial)
+
+    def _apply_battery(self, raw: Any) -> bool:
+        pct, display = _parse_bat(raw)
+        if pct is None and display != "offline":
+            # The app ignores BAT=ok and U-prefixed registration responses.
+            # They must not erase a previously known battery percentage.
+            return False
+        self._pct, self._display = pct, display
+        return True
 
     @callback
     def _handle_update(self, reported: dict) -> None:
         if "BAT" not in reported:
             return
-        self._pct, self._display = _parse_bat(reported["BAT"])
-        self.async_write_ha_state()
+        if self._apply_battery(reported["BAT"]):
+            self._live_updates += 1
+            self._next_refresh = monotonic() + _BATTERY_REFRESH_SECONDS
+            self.async_write_ha_state()

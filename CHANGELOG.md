@@ -4,6 +4,10 @@ All notable changes to the Zemote Home Assistant integration are documented here
 
 ## Unreleased
 
+- Registered lock battery independently of audit-history availability, retried
+  failed shadow reads, and added a read-only MQTT GET fallback. Kept valid
+  percentages across BAT acknowledgements and shared numeric battery_level with
+  the lock for HomeKit battery support.
 - Added an AC Power switch with plain On/Off controls that follows the existing
   climate entity and delegates to its power commands.
 - Rounded HomeKit half-degree/unit-converted temperature requests to supported
