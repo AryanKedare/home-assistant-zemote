@@ -2,8 +2,11 @@
 
 All notable changes to the Zemote Home Assistant integration are documented here.
 
-## Unreleased
+## 1.8.0 - 2026-11-05
 
+- Migrated AC temperature unit and target attributes to Home Assistant's native
+  temperature API, removing 2026.11 deprecation warnings. Kept property adapters
+  for older HA versions and preserved the 16–30°C range and one-degree step.
 - Registered lock battery independently of audit-history availability, retried
   failed shadow reads, and added a read-only MQTT GET fallback. Kept valid
   percentages across BAT acknowledgements and shared numeric battery_level with

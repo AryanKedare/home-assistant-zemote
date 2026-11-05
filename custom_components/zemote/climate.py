@@ -56,7 +56,7 @@ class ZemoteACClimate(ClimateEntity):
     _attr_has_entity_name = True
     _attr_name = None
     _attr_should_poll = True
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_min_temp = 16.0
     _attr_max_temp = 30.0
     _attr_target_temperature_step = 1.0
@@ -69,6 +69,17 @@ class ZemoteACClimate(ClimateEntity):
         | ClimateEntityFeature.TURN_OFF
     )
 
+    # Pre-2026.11 HA reads the old properties. Define adapters only on that
+    # API; modern HA must not see deprecated overrides or attribute accesses.
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        @property
+        def temperature_unit(self) -> str:
+            return self._attr_native_temperature_unit
+
+        @property
+        def target_temperature(self) -> float | None:
+            return self._attr_native_target_temperature
+
     def __init__(self, hub: Any, device: dict[str, Any]) -> None:
         self._hub = hub
         self._device = device
@@ -79,7 +90,7 @@ class ZemoteACClimate(ClimateEntity):
 
         self._attr_unique_id = f"zemote_{device['applianceId']}_climate"
         self._attr_hvac_mode = HVACMode.OFF
-        self._attr_target_temperature = 22.0
+        self._attr_native_target_temperature = 22.0
         self._attr_fan_mode = "AUTO"
         self._attr_swing_mode = "off"
         self._attr_fan_modes = ["AUTO"]
@@ -128,8 +139,8 @@ class ZemoteACClimate(ClimateEntity):
             ]
             fans = ac_fan_modes(self._commands)
             if temps:
-                if self._attr_target_temperature not in temps:
-                    self._attr_target_temperature = temps[0]
+                if self._attr_native_target_temperature not in temps:
+                    self._attr_native_target_temperature = temps[0]
             if fans:
                 self._attr_fan_modes = fans
                 if self._attr_fan_mode not in fans:
@@ -167,7 +178,7 @@ class ZemoteACClimate(ClimateEntity):
     async def async_turn_on(self) -> None:
         if not await self._ensure_profile():
             return
-        command = ac_lookup_power(self._commands, True, self._attr_target_temperature)
+        command = ac_lookup_power(self._commands, True, self._attr_native_target_temperature)
         if self._send(command, "power on"):
             self._attr_hvac_mode = HVACMode.COOL
             self.async_write_ha_state()
@@ -175,7 +186,7 @@ class ZemoteACClimate(ClimateEntity):
     async def async_turn_off(self) -> None:
         if not await self._ensure_profile():
             return
-        command = ac_lookup_power(self._commands, False, self._attr_target_temperature)
+        command = ac_lookup_power(self._commands, False, self._attr_native_target_temperature)
         if self._send(command, "power off"):
             self._attr_hvac_mode = HVACMode.OFF
             self.async_write_ha_state()
@@ -203,14 +214,14 @@ class ZemoteACClimate(ClimateEntity):
             self._attr_fan_mode or "AUTO",
         )
         if self._send(command, f"temperature {temperature:g} C"):
-            self._attr_target_temperature = temperature
+            self._attr_native_target_temperature = temperature
             self._attr_hvac_mode = HVACMode.COOL
             self.async_write_ha_state()
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         if not await self._ensure_profile():
             return
-        temperature = self._attr_target_temperature or self._attr_min_temp or 22.0
+        temperature = self._attr_native_target_temperature or self._attr_min_temp or 22.0
         command = ac_lookup_fan(
             self._commands,
             float(temperature),
@@ -226,7 +237,7 @@ class ZemoteACClimate(ClimateEntity):
         if not await self._ensure_profile():
             return
         swing_on = swing_mode.lower() == "on"
-        temperature = self._attr_target_temperature or self._attr_min_temp or 22.0
+        temperature = self._attr_native_target_temperature or self._attr_min_temp or 22.0
         command = ac_lookup_swing(
             self._commands,
             float(temperature),
@@ -259,7 +270,7 @@ class ZemoteACClimate(ClimateEntity):
             (min_temp is None or temperature >= min_temp)
             and (max_temp is None or temperature <= max_temp)
         ):
-            self._attr_target_temperature = float(temperature)
+            self._attr_native_target_temperature = float(temperature)
 
         fan_candidate = "AUTO" if fan == 0 and "AUTO" in self._attr_fan_modes else str(fan)
         if fan_candidate in self._attr_fan_modes:
